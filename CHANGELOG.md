@@ -36,7 +36,17 @@
 
 - 测试 **99 → 117 项全绿**（新增 `responses-sanitize` 组：字段透传/effort 映射/Chat 转 input/tool 拍平/tool 链转换/usage 归一）。
 - 踩坑留档：改这块时把 `let finalized/upstreamDone` 一并删了 → 运行时 `finalized is not defined`、流被掐断（curl `HTTP=000`）。**改代码块前后要核对该块的变量声明是否被连带删掉**。
-- `providers.json` 不含在仓库内（含明文 key，已 gitignore），`"api":"responses"` 需在本地配置里手动加，或在面板里补。
+- `providers.json` 不含在仓库内（含明文 key，已 gitignore）；Responses 站可在 provider 管理界面选协议，示例配置默认标注 `"api":"chat"`。
+
+### Claude Code 兼容与 HTTP 路由集成验收
+
+- Provider 管理界面可选择 `Chat Completions` 或 `Responses`，表格与 AI 配置提案显示协议；后端拒绝未知 `api` 值，避免拼错后静默回退。
+- `/v1/messages` 增加 Anthropic Messages 适配：接受 `x-api-key` 或 Bearer；转换 system、工具定义、`tool_use` / `tool_result` 历史；Chat 与 Responses 上游都可返回 Anthropic Messages JSON 或 SSE 事件流。
+- Responses SSE 解析器按字节增量处理跨 chunk、CRLF 与 UTF-8 字符边界；`response.failed` 和 `response.incomplete` 映射为明确的失败或截断状态。原生 Responses/Chat 透传流发生上游错误或提前关闭时，会发送协议错误帧并结束响应，避免客户端无限等待。
+- 修复 Anthropic 非流式请求误发 SSE 片段后又尝试写 JSON 的问题；Chat 上游转 Anthropic 会等待 `[DONE]` 后再结束，确保收齐晚到的 usage 块。未预期的路由异常现在结束客户端响应并返回协议对应的 500 错误。
+- Anthropic 文本/图片混合块按原顺序转换；base64/URL 文件映射为 Responses `input_file`，文本文件映射为文本块。Chat-only provider 不会接收不支持的文件块，无法识别的文档来源返回明确 400。
+- 新增本地 mock 上游 HTTP 集成测试，并接入 `tests/run-tests.js` 与 pre-commit hook。验收结果：**141 项单元断言 + 27 项 HTTP 集成断言全部通过**，覆盖 Responses 原生流/聚合/断流、Chat 流/非流/断流、工具往返、Claude 流/非流/工具/usage/多模态、鉴权、错误和 Chat-only provider 的协议拒绝。
+- 本机重启后以 `gpt-6.3-astra` 实测：Responses 流式 200 + `response.completed`；Chat 流式/非流式均 200；强制 `lookup` 工具调用后回填工具结果，第二轮返回正确答复。Anthropic `/v1/messages` 以 `x-api-key` 实测流式与非流式均 200，分别返回完整 SSE 收尾与 `type: message` JSON。
 
 ## 2026-12-05
 

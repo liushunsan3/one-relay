@@ -1,12 +1,12 @@
 /**
- * One-Relay 零依赖测试套件（node tests/run-tests.js）
+ * One-Relay 零依赖单元与 HTTP 集成测试套件（node tests/run-tests.js）
  *
- * 策略：router.js 是常驻服务（require 会 listen），不能直接 require。
- * 这里用「平衡大括号扫描」从源码提取目标纯函数 + 注入 mock 上下文后 eval，
- * 对核心路由决策做断言。函数改名/删除时这里会直接报 not found，防止静默漂移。
+ * 策略：router.js 是常驻服务（require 会 listen），单元测试从源码提取纯函数注入 mock 上下文；
+ * 末尾另起临时代理与 mock 上游，覆盖实际路由、流式和客户端协议响应。
  */
 const fs = require('fs');
 const path = require('path');
+const { spawnSync } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
 const routerSrc = fs.readFileSync(path.join(ROOT, 'router.js'), 'utf8');
@@ -258,6 +258,14 @@ runGroup('responses-sanitize', `
   const RESPONSES_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
   ${extractFn(routerSrc, 'sanitizeResponsesBody')}
   ${extractFn(routerSrc, 'chatMessagesToResponsesInput')}
+  ${extractFn(routerSrc, 'responsesTool')}
+  ${extractFn(routerSrc, 'normalizeResponsesToolChoice')}
+  ${extractFn(routerSrc, 'anthropicRequestToChat')}
+  ${extractFn(routerSrc, 'anthropicMessagesToChatMessages')}
+  ${extractFn(routerSrc, 'anthropicMessageFromChat')}
+  ${extractFn(routerSrc, 'anthropicError')}
+  ${extractFn(routerSrc, 'responsesUsageToAnthropic')}
+  ${extractFn(routerSrc, 'createSseParser')}
   ${extractFn(routerSrc, 'fixMessage')}
   ${extractFn(routerSrc, 'fixTool')}
 
@@ -300,6 +308,58 @@ runGroup('responses-sanitize', `
   eq(parseResponsesUsageFromTail('{"type":"response.created"}'), null, '无 usage 返回 null');
   eq(parseResponsesUsageFromTail('{"usage":{"input_tokens":3463,"cached_tokens":3328,"output_tokens":14}}').prompt_tokens_details.cached_tokens, 3328, 'cached_tokens 提取');
 
+  // Native Responses input accepts both array and string forms; a string input must not be replaced by []
+  eq(sanitizeResponsesBody({ model: 'gpt', input: 'plain prompt', stream: true }, 'm').input, 'plain prompt', 'Responses string input 原样保留');
+  // Anthropic Messages → canonical Chat → Responses: blocks, tool history, images, tool choice and limits
+  const ar = anthropicRequestToChat({
+    system: 'Be concise', max_tokens: 900, stop_sequences: ['END'], tool_choice: { type: 'tool', name: 'lookup' },
+    tools: [{ name: 'lookup', input_schema: { type: 'object' } }],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'find' }, { type: 'tool_result', tool_use_id: 'tu1', content: 'found' }] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'lookup', input: { q: 'x' } }] },
+    ],
+  });
+  eq(ar.stop, ['END'], 'Anthropic stop_sequences 转 stop');
+  eq(ar.tool_choice.type, 'function', 'Anthropic named tool_choice 转 Chat function');
+  eq(ar.messages[1].tool_call_id, 'tu1', 'Anthropic tool_result 转 tool role');
+  eq(ar.messages[2].tool_calls[0].function.name, 'lookup', 'Anthropic tool_use 转 assistant.tool_calls');
+  const anthResponses = sanitizeResponsesBody({
+    system: 'Be concise', max_tokens: 900, tool_choice: { type: 'tool', name: 'lookup' },
+    tools: [{ name: 'lookup', input_schema: { type: 'object' } }],
+    messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'lookup', input: { q: 'x' } }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'found' }] }],
+  }, 'm', 'anthropic');
+  eq(anthResponses.input[0].role, 'system', 'Anthropic system 转 input 首项');
+  eq(anthResponses.input[1].type, 'function_call', 'Anthropic tool_use 转 Responses function_call');
+  eq(anthResponses.input[2].type, 'function_call_output', 'Anthropic tool_result 转 Responses function_call_output');
+  eq(anthResponses.max_output_tokens, 900, 'Anthropic max_tokens 转 Responses max_output_tokens');
+  eq(anthResponses.tools[0].name, 'lookup', 'Anthropic input_schema 转 Responses tool');
+  eq(anthResponses.tool_choice.name, 'lookup', 'Anthropic named tool_choice 转 Responses function');
+  // Chat OpenAI image blocks remain multimodal Responses input items
+  const imgInput = chatMessagesToResponsesInput([{ role: 'user', content: [{ type: 'text', text: 'see' }, { type: 'image_url', image_url: { url: 'https://img.test/a.png' } }] }]);
+  eq(imgInput[0].content[1].type, 'input_image', 'Chat image_url 转 Responses input_image');
+  eq(imgInput[0].content[1].image_url, 'https://img.test/a.png', 'image_url 保留');
+
+  const anthMsg = anthropicMessageFromChat({ model: 'm', choices: [{ finish_reason: 'tool_calls', message: { content: 'calling', tool_calls: [{ id: 'tu1', function: { name: 'lookup', arguments: '{"q":"x"}' } }] } }], usage: { prompt_tokens: 5, completion_tokens: 3 } }, 'm', 'msg_test');
+  eq(anthMsg.type, 'message', 'Anthropic 非流式响应 type');
+  eq(anthMsg.stop_reason, 'tool_use', 'Chat tool_calls → Anthropic tool_use stop');
+  eq(anthMsg.content[1].type, 'tool_use', 'Chat tool_calls → Anthropic tool_use block');
+  eq(anthMsg.usage.input_tokens, 5, 'Chat usage → Anthropic input_tokens');
+  eq(anthropicError(401, 'bad').error.type, 'authentication_error', 'Anthropic 401 error schema');
+  eq(responsesUsageToAnthropic({ prompt_tokens: 12, completion_tokens: 4 }).output_tokens, 4, 'Responses usage → Anthropic usage');
+
+  // Incremental SSE parser: CRLF, multiple data lines, partial frames and split UTF-8 characters
+  const { StringDecoder } = require('string_decoder');
+  const events = [];
+  const parser = createSseParser(e => events.push(e), StringDecoder);
+  const sseBytes = Buffer.from('event: demo\\r\\ndata: 温\\r\\ndata: 泉\\r\\n\\r\\n', 'utf8');
+  const utf8Cut = sseBytes.indexOf(Buffer.from('温', 'utf8')) + 1;
+  parser.push(sseBytes.subarray(0, utf8Cut));
+  parser.push(sseBytes.subarray(utf8Cut));
+  parser.end();
+  eq(events.length, 1, '分块 SSE 只派发一个事件');
+  eq(events[0].event, 'demo', 'SSE event 名保留');
+  eq(events[0].data, '温\\n泉', '多 data 行按 SSE 规则合并且 UTF-8 正确');
+
   // Chat 工具链 → Responses input items（不转换的话第二轮工具调用会被当普通文字）
   const conv = chatMessagesToResponsesInput([
     { role: 'system', content: 'sys' },
@@ -330,6 +390,8 @@ runGroup('misc-router', `
   eq(maskKey('12345678'), '***', '8字符key全遮');
   eq(maskKey(''), '', '空key返回空');
   eq(validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'] }]), null, '合法配置通过');
+  eq(validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'], api: 'responses' }]), null, 'Responses provider 配置通过');
+  ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'], api: 'unknown' }]) === 'string', '未知 provider api 协议报错');
   ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: [] }]) === 'string', '空models报错');
   ok(typeof validateProviders([]) === 'string', '空列表报错');
   ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'] }, { name: 'a', baseUrl: 'https://y.com/v1', key: 'k', models: ['m'] }]) === 'string', '重名报错');
@@ -389,3 +451,10 @@ if (failures.length) {
   failures.forEach((f, i) => console.log(`  ${i + 1}. ${f}`));
   process.exit(1);
 }
+
+const integration = spawnSync(process.execPath, [path.join(__dirname, 'integration.js')], { stdio: 'inherit' });
+if (integration.error) {
+  console.error(`集成测试启动失败: ${integration.error.message}`);
+  process.exit(1);
+}
+if (integration.status !== 0) process.exit(integration.status || 1);

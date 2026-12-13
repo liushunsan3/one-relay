@@ -5,9 +5,11 @@ providers.json.bak1
 providers.json.bak2
 providers.json.bak3
 settings.json
+settings.json.bak*
 memory.json
 memory.json.broken-*
 stats.json
+turn-stats.json
 logs/
 run-state-*.json
 heartbeat-*.txt

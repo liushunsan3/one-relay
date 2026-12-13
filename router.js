@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
+const { StringDecoder } = require('string_decoder');
 const APP_DIR = __dirname;
 const TAG = process.env.RP_PORT && process.env.RP_PORT !== '3099' ? process.env.RP_PORT : 'main';
 const MY_PORT = parseInt(process.env.RP_PORT || '3099', 10);
@@ -57,10 +58,11 @@ function loadProviders(list) {
       rps: Number(p.rps) > 0 ? Number(p.rps) : 0, // 该站每秒请求上限（0=不限），避免撞上游 RPS 限速
       rpm: Number(p.rpm) > 0 ? Number(p.rpm) : 0, // 该站每分钟请求上限（0=不限），应对 RPM/TPM 型配额
       passthroughExtras: p.passthroughExtras === true, // 透传客户端原始字段（含非标准参数），见 sanitizeBody
-      // Responses 协议站（如 gtp/jarvisai.to）：只收 /v1/responses 且必须流式，Chat Completions 直接 404。
-      // 配了这项后该站一律按 Responses 协议转发，请求体走 sanitizeResponsesBody（见该函数注释）
-      api: p.api === 'responses' ? 'responses' : 'chat',
+      api: p.api === undefined ? 'chat' : p.api,
     };
+    if (!['chat', 'responses'].includes(map[p.name].api)) {
+      throw new Error(`${p.name}: api 只能是 "chat" 或 "responses"`);
+    }
   }
   return map;
 }
@@ -509,94 +511,279 @@ function sanitizeBody(parsed, realModel, passthroughExtras) {
   return out;
 }
 
-// Responses 协议站的请求体清洗（api:"responses" 的站专用）
-// 与 sanitizeBody 的白名单思路相反：Responses 协议字段很多且会扩展，**先原样复制全部字段**，
-// 只改本代理必须改写的（模型名、reasoning effort）。此前按 Chat 白名单重写，会把 input/store/include
-// 全部丢掉，发给上游只剩 93B 的空壳，上游只能回 400（jarvisai.to 实测）。
+// Responses 协议站请求体归一化：保留 Responses 原字段，只转换客户端协议专属字段。
 const RESPONSES_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-function sanitizeResponsesBody(parsed, realModel) {
+function sanitizeResponsesBody(parsed, realModel, clientProtocol = 'chat') {
+  const source = clientProtocol === 'anthropic' ? anthropicRequestToChat(parsed) : parsed;
   const out = {};
-  for (const k of Object.keys(parsed)) {
+  for (const k of Object.keys(source)) {
     if (k === 'model' || k === 'messages' || k === 'system' || k === 'stream_options' ||
         k === 'max_tokens' || k === 'max_completion_tokens' || k === 'reasoning_effort' ||
-        k === 'thinking' || k === 'enable_thinking') continue;
-    out[k] = parsed[k];
+        k === 'thinking' || k === 'enable_thinking' || k === 'anthropic_version' ||
+        k === 'stop' || k === 'stop_sequences' || k === 'tool_choice') continue;
+    out[k] = source[k];
   }
   out.model = realModel;
-  out.stream = true; // 该协议站普遍强制流式（jarvisai 非流式直接 400 stream_required）
-  // 已有 input 就透传；只有 Chat 风格 messages 的（ZCode/其他 Chat 客户端）才转成 input
-  if (!Array.isArray(out.input)) {
-    let messages = Array.isArray(parsed.messages) ? parsed.messages.map(fixMessage) : [];
-    if (parsed.system !== undefined) {
-      let sysText = '';
-      if (typeof parsed.system === 'string') sysText = parsed.system;
-      else if (Array.isArray(parsed.system)) sysText = parsed.system.map(b => (typeof b === 'string' ? b : (b && b.text) || '')).join('\n\n');
+  out.stream = true; // Responses-only upstream may require streaming even for a non-stream client
+  // Preserve Responses input in either supported form (string or array); only Chat/Anthropic messages are converted.
+  if (!Object.prototype.hasOwnProperty.call(source, 'input')) {
+    const messages = Array.isArray(source.messages) ? source.messages.map(fixMessage) : [];
+    if (source.system !== undefined) {
+      const sysText = typeof source.system === 'string' ? source.system
+        : Array.isArray(source.system) ? source.system.map(b => typeof b === 'string' ? b : (b && b.text) || '').join('\n\n') : '';
       if (sysText) messages.unshift({ role: 'system', content: sysText });
     }
     out.input = chatMessagesToResponsesInput(messages);
   }
-  // reasoning.effort 合法值只有 low/medium/high/xhigh/max，传 "none"/"minimal" 会被上游 400
-  const effort = (parsed.reasoning && parsed.reasoning.effort) || parsed.reasoning_effort;
+  if (source.system !== undefined && !out.instructions && !Array.isArray(source.messages) && !Object.prototype.hasOwnProperty.call(source, 'input')) {
+    out.instructions = typeof source.system === 'string' ? source.system : '';
+  }
+  const effort = (source.reasoning && source.reasoning.effort) || source.reasoning_effort;
   if (effort !== undefined) {
     const eff = String(effort).toLowerCase();
-    out.reasoning = { ...(parsed.reasoning || {}), effort: RESPONSES_EFFORTS.includes(eff) ? eff : 'low' };
+    out.reasoning = { ...(source.reasoning || {}), effort: RESPONSES_EFFORTS.includes(eff) ? eff : 'low' };
+  } else if (source.thinking && source.thinking.type === 'enabled') {
+    const budget = Number(source.thinking.budget_tokens) || 0;
+    out.reasoning = { ...(source.reasoning || {}), effort: budget >= 8192 ? 'high' : budget >= 4096 ? 'medium' : 'low' };
   }
-  // max_output_tokens 兼容 Chat 的 max_tokens / max_completion_tokens
   if (out.max_output_tokens === undefined) {
-    const mt = Number(parsed.max_output_tokens || parsed.max_completion_tokens || parsed.max_tokens);
+    const mt = Number(source.max_output_tokens || source.max_completion_tokens || source.max_tokens);
     if (mt > 0) out.max_output_tokens = mt;
   }
-  if (Array.isArray(out.tools) && out.tools.length > 0) {
-    // Anthropic 的 input_schema 工具、OpenAI Chat 的 {type:function,function:{...}} 都拍平成 Responses 的扁平格式
-    out.tools = out.tools.map(t => {
-      if (!t || typeof t !== 'object') return t;
-      if (t.function && typeof t.function === 'object') {
-        return { ...t.function, type: 'function' };
+  if (Array.isArray(source.tools) && source.tools.length) {
+    out.tools = source.tools.map(responsesTool);
+  }
+  const choice = normalizeResponsesToolChoice(source.tool_choice, clientProtocol);
+  if (choice !== undefined) out.tool_choice = choice;
+  return out;
+}
+
+function responsesTool(tool) {
+  if (!tool || typeof tool !== 'object') return tool;
+  if (tool.function && typeof tool.function === 'object') {
+    return { ...tool.function, type: 'function' };
+  }
+  if (tool.input_schema) {
+    return { type: 'function', name: tool.name, description: tool.description || '', parameters: tool.input_schema };
+  }
+  return tool;
+}
+
+function normalizeResponsesToolChoice(choice, clientProtocol) {
+  if (choice === undefined) return undefined;
+  if (clientProtocol === 'anthropic' && choice && typeof choice === 'object') {
+    if (choice.type === 'any') return 'required';
+    if (choice.type === 'tool' && choice.name) return { type: 'function', name: choice.name };
+    if (choice.type === 'auto' || choice.type === 'none') return choice.type;
+  }
+  if (choice && typeof choice === 'object' && choice.type === 'function' && choice.function) {
+    return { type: 'function', name: choice.function.name };
+  }
+  return choice;
+}
+
+// Anthropic Messages input → canonical Chat messages, reused by Chat and Responses upstreams.
+function anthropicRequestToChat(parsed) {
+  const out = { ...parsed, messages: anthropicMessagesToChatMessages(parsed.messages || []) };
+  const choice = parsed.tool_choice;
+  if (choice && typeof choice === 'object') {
+    if (choice.type === 'any') out.tool_choice = 'required';
+    else if (choice.type === 'tool' && choice.name) out.tool_choice = { type: 'function', function: { name: choice.name } };
+    else if (choice.type === 'auto' || choice.type === 'none') out.tool_choice = choice.type;
+  }
+  if (Array.isArray(parsed.stop_sequences)) out.stop = parsed.stop_sequences;
+  delete out.anthropic_version;
+  delete out.stop_sequences;
+  return out;
+}
+
+function anthropicDocumentToChatBlock(block) {
+  const source = block && block.source;
+  if (!source || typeof source !== 'object') return null;
+  if (source.type === 'text' && typeof source.data === 'string') return { type: 'text', text: source.data };
+  const filename = block.title || block.name || undefined;
+  if (source.type === 'base64' && source.data && source.media_type) {
+    return { type: 'input_file', file_data: `data:${source.media_type};base64,${source.data}`, filename };
+  }
+  if (source.type === 'url' && source.url) return { type: 'input_file', file_url: source.url, filename };
+  return null;
+}
+
+function anthropicDocumentIssue(messages) {
+  for (const msg of Array.isArray(messages) ? messages : []) {
+    for (const block of Array.isArray(msg && msg.content) ? msg.content : []) {
+      if (block && block.type === 'document' && !anthropicDocumentToChatBlock(block)) {
+        return 'Unsupported Anthropic document source; use base64, text, or URL source';
       }
-      return fixTool(t);
-    });
+    }
+  }
+  return null;
+}
+
+function anthropicHasBinaryDocument(messages) {
+  return (Array.isArray(messages) ? messages : []).some(msg =>
+    Array.isArray(msg && msg.content) && msg.content.some(block =>
+      block && block.type === 'document' && block.source && block.source.type !== 'text'
+    )
+  );
+}
+
+function anthropicMessagesToChatMessages(messages) {
+  const out = [];
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    const blocks = Array.isArray(msg.content) ? msg.content : [{ type: 'text', text: msg.content == null ? '' : String(msg.content) }];
+    const content = [], calls = [], ordered = [];
+    const flushContent = () => {
+      if (!content.length) return;
+      const value = content.length === 1 && content[0].type === 'text' ? content[0].text : content.splice(0);
+      ordered.push({ role: 'user', content: value });
+      content.length = 0;
+    };
+    for (const block of blocks) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'text' && typeof block.text === 'string') content.push({ type: 'text', text: block.text });
+      else if (block.type === 'image' && block.source) {
+        const src = block.source;
+        if (src.type === 'base64' && src.data) content.push({ type: 'image_url', image_url: { url: `data:${src.media_type || 'image/jpeg'};base64,${src.data}` } });
+        else if (src.type === 'url' && src.url) content.push({ type: 'image_url', image_url: { url: src.url } });
+      } else if (block.type === 'document') {
+        const doc = anthropicDocumentToChatBlock(block);
+        if (doc) content.push(doc);
+      } else if (block.type === 'tool_use') {
+        calls.push({ id: block.id, type: 'function', function: { name: block.name, arguments: JSON.stringify(block.input || {}) } });
+      } else if (block.type === 'tool_result') {
+        flushContent();
+        const value = Array.isArray(block.content) ? block.content.map(x => x && x.text || '').join('\n') : block.content;
+        ordered.push({ role: 'tool', tool_call_id: block.tool_use_id, content: value == null ? '' : String(value) });
+      }
+    }
+    if (msg.role === 'assistant') {
+      const value = content.length === 1 && content[0].type === 'text' ? content[0].text : content.length ? content : null;
+      if (value !== null || calls.length) out.push({ role: 'assistant', content: value, ...(calls.length ? { tool_calls: calls } : {}) });
+    } else {
+      flushContent();
+      out.push(...ordered);
+    }
   }
   return out;
 }
 
-// Chat messages → Responses input items。
-// 关键：Chat 用 assistant.tool_calls 与 role:"tool" 表达函数调用，Responses 用扁平的
-//   {type:"function_call",call_id,name,arguments} 和 {type:"function_call_output",call_id,output}
-// 不转换的话多轮工具链第二轮就会被上游当普通文字（实测上游接受 role:"tool" 但不当作工具结果）。
+// Chat messages → Responses input items, including image blocks and function-call history.
 function chatMessagesToResponsesInput(messages) {
   const out = [];
-  const asText = (c) => {
-    if (typeof c === 'string') return c;
-    if (c === null || c === undefined) return '';
-    if (Array.isArray(c)) return c.map(b => (typeof b === 'string' ? b : (b && (b.text || b.content)) || '')).join('\n');
-    return JSON.stringify(c);
+  const contentFor = (content) => {
+    if (typeof content === 'string') return content;
+    if (content === null || content === undefined) return '';
+    if (!Array.isArray(content)) return JSON.stringify(content);
+    return content.map(b => {
+      if (typeof b === 'string') return { type: 'input_text', text: b };
+      if (!b || typeof b !== 'object') return null;
+      if (b.type === 'text') return { type: 'input_text', text: b.text || '' };
+      if (b.type === 'input_text' || b.type === 'input_image' || b.type === 'input_file') return b;
+      if (b.type === 'image_url' && b.image_url) return { type: 'input_image', image_url: typeof b.image_url === 'string' ? b.image_url : b.image_url.url, detail: b.image_url.detail };
+      return null;
+    }).filter(Boolean);
   };
   for (const m of messages) {
     if (!m || typeof m !== 'object') continue;
     const role = m.role;
-    if (role === 'tool' || role === 'function') { // 工具结果
-      const cid = m.tool_call_id || m.call_id || m.name || '';
-      out.push({ type: 'function_call_output', call_id: cid, output: asText(m.content) });
+    if (role === 'tool' || role === 'function') {
+      out.push({ type: 'function_call_output', call_id: m.tool_call_id || m.call_id || m.name || '', output: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '') });
       continue;
     }
     if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
-      const text = asText(m.content);
-      if (text) out.push({ role: 'assistant', content: text });
+      const textContent = contentFor(m.content);
+      if (textContent) out.push({ role: 'assistant', content: textContent });
       for (const tc of m.tool_calls) {
         const fn = tc.function || {};
-        out.push({
-          type: 'function_call',
-          call_id: tc.id || fn.call_id || `call_${out.length}`,
-          name: fn.name || tc.name || '',
-          arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments || {}),
-        });
+        out.push({ type: 'function_call', call_id: tc.id || fn.call_id || `call_${out.length}`, name: fn.name || tc.name || '', arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments || {}) });
       }
       continue;
     }
-    if (role === 'assistant' && m.content === null) continue; // 空的 assistant（只有 tool_calls）不产生文本项
-    out.push({ role: role || 'user', content: m.content === null || m.content === undefined ? '' : m.content });
+    if (role === 'assistant' && m.content === null) continue;
+    out.push({ role: role || 'user', content: contentFor(m.content) });
   }
   return out;
+}
+
+// Responses SSE reader. It handles LF/CRLF/CR framing, multiple data lines, and UTF-8 split across buffers.
+function createSseParser(onEvent, StringDecoderCtor) {
+  const decoder = StringDecoderCtor ? new StringDecoderCtor('utf8') : null;
+  let line = '', event = '', data = [], skipLF = false;
+  const dispatch = () => {
+    if (data.length) onEvent({ event: event || 'message', data: data.join('\n') });
+    event = ''; data = [];
+  };
+  const feedText = (text) => {
+    for (const ch of text) {
+      if (ch === '\r') { processLine(); skipLF = true; continue; }
+      if (ch === '\n') { if (skipLF) { skipLF = false; continue; } processLine(); continue; }
+      skipLF = false; line += ch;
+    }
+  };
+  const processLine = () => {
+    if (!line) { dispatch(); return; }
+    if (line[0] === ':') { line = ''; return; }
+    const i = line.indexOf(':');
+    const field = i < 0 ? line : line.slice(0, i);
+    let value = i < 0 ? '' : line.slice(i + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') event = value;
+    else if (field === 'data') data.push(value);
+    line = '';
+  };
+  return {
+    push(chunk) { feedText(decoder ? decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)) : String(chunk)); },
+    end() { if (decoder) feedText(decoder.end()); if (line) processLine(); dispatch(); },
+  };
+}
+
+function anthropicMessageFromChat(chat, model, id) {
+  const choice = chat && chat.choices && chat.choices[0] || {};
+  const msg = choice.message || {};
+  const content = [];
+  const text = typeof msg.content === 'string' ? msg.content : Array.isArray(msg.content)
+    ? msg.content.map(x => typeof x === 'string' ? x : x && x.text || '').join('') : '';
+  if (text) content.push({ type: 'text', text });
+  for (const call of msg.tool_calls || []) {
+    const fn = call.function || {};
+    let input = {};
+    try { input = typeof fn.arguments === 'string' ? JSON.parse(fn.arguments || '{}') : fn.arguments || {}; } catch (e) { input = {}; }
+    content.push({ type: 'tool_use', id: call.id || `toolu_${content.length}`, name: fn.name || '', input });
+  }
+  const usage = chat && chat.usage || {};
+  const reason = choice.finish_reason === 'tool_calls' ? 'tool_use' : choice.finish_reason === 'length' ? 'max_tokens' : 'end_turn';
+  return {
+    id: id || chat.id || `msg_${Date.now().toString(36)}`, type: 'message', role: 'assistant', content,
+    model: model || chat.model || '', stop_reason: reason, stop_sequence: null,
+    usage: { input_tokens: usage.prompt_tokens || 0, output_tokens: usage.completion_tokens || 0 },
+  };
+}
+
+function anthropicError(status, message) {
+  const type = status === 401 ? 'authentication_error' : status === 429 ? 'rate_limit_error' : status >= 500 ? 'api_error' : 'invalid_request_error';
+  return { type: 'error', error: { type, message: String(message || '上游请求失败') } };
+}
+
+function sendClientError(res, protocol, status, message, type) {
+  if (protocol === 'anthropic') {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(anthropicError(status, message)));
+    return;
+  }
+  sendJSON(res, status, { error: { message: String(message || 'Request failed'), type: type || 'proxy_error' } });
+}
+
+function extractUpstreamErrorMessage(body) {
+  try {
+    const parsed = JSON.parse(body || '{}');
+    return parsed.error && (parsed.error.message || parsed.error.type) || parsed.message || String(body || '上游请求失败').slice(0, 500);
+  } catch (e) { return String(body || '上游请求失败').slice(0, 500); }
+}
+
+function responsesUsageToAnthropic(usage) {
+  return { input_tokens: usage && usage.prompt_tokens || 0, output_tokens: usage && usage.completion_tokens || 0 };
 }
 
 function fixMessage(msg) {
@@ -1148,6 +1335,7 @@ function validateProviders(list) {
     if (typeof p.key !== 'string' || !p.key) return `${p.name}: 缺少 key`;
     if (!Array.isArray(p.models) || p.models.length === 0) return `${p.name}: models 必须是非空数组`;
     if (p.aliases && typeof p.aliases !== 'object') return `${p.name}: aliases 必须是对象`;
+    if (p.api !== undefined && !['chat', 'responses'].includes(p.api)) return `${p.name}: api 只能是 "chat" 或 "responses"`;
   }
   return null;
 }
@@ -1187,7 +1375,7 @@ const ASSISTANT_SYSTEM = `你是「中转站配置助手」，服务于运行在
 ## 变更提案协议（严格遵守）
 - 先用中文简要说明，再输出一个 json 代码块，内容为操作数组（支持一次多个操作）：
 \`\`\`json
-[{"action":"add","provider":{"name":"站标识","baseUrl":"https://...","key":"{{KEY_1}}","models":["模型A","模型B"],"aliases":{"统一别名":"真实模型名"},"enabled":true}}]
+[{"action":"add","provider":{"name":"站标识","baseUrl":"https://...","key":"{{KEY_1}}","models":["模型A","模型B"],"aliases":{"统一别名":"真实模型名"},"api":"chat","enabled":true}}]
 \`\`\`
 - action 取值：add（新增）/ update（更新，需输出完整对象，把不变字段的原值带上）/ delete（删除，只需 name）
 - baseUrl 只能来自用户消息原文，禁止编造或修改域名
@@ -1986,7 +2174,8 @@ server = http.createServer((req, res) => {
 
   if (method === 'GET' && reqPath === '/v1/models') {
     const auth = req.headers.authorization || '';
-    if (settings.apiKey && auth !== `Bearer ${settings.apiKey}`) {
+    const apiKey = req.headers['x-api-key'] || '';
+    if (settings.apiKey && auth !== `Bearer ${settings.apiKey}` && apiKey !== settings.apiKey) {
       return sendJSON(res, 401, { error: { message: 'API Key 无效', type: 'auth_error' } });
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2005,17 +2194,18 @@ server = http.createServer((req, res) => {
 
   // apiKey 校验（默认 sk-router 与现有客户端一致）
   const auth = req.headers.authorization || '';
-  if (settings.apiKey && auth !== `Bearer ${settings.apiKey}`) {
+  const apiKey = req.headers['x-api-key'] || '';
+  if (settings.apiKey && auth !== `Bearer ${settings.apiKey}` && apiKey !== settings.apiKey) {
+    if (reqPath === '/v1/messages' || reqPath === '/v1/input_messages') return sendClientError(res, 'anthropic', 401, 'API Key 无效');
     return sendJSON(res, 401, { error: { message: 'API Key 无效（在管理面板「设置」中配置）', type: 'auth_error' } });
   }
 
-  // Anthropic 端点统一转成 OpenAI chat/completions
-  let upstreamPath = reqPath;
-  if (reqPath === '/v1/messages' || reqPath === '/v1/input_messages') {
-    upstreamPath = '/v1/chat/completions';
-  }
+    // `/v1/messages` is an Anthropic client protocol; keep its identity for request and response adaptation.
+    const clientProtocol = reqPath === '/v1/messages' || reqPath === '/v1/input_messages'
+      ? 'anthropic' : reqPath === '/v1/responses' ? 'responses' : 'chat';
+    const upstreamPath = clientProtocol === 'anthropic' ? '/v1/chat/completions' : reqPath;
 
-  let body = '';
+    let body = '';
   req.on('data', chunk => { body += chunk; });
   req.on('end', async () => {
     try {
@@ -2023,18 +2213,31 @@ server = http.createServer((req, res) => {
     try {
       parsed = JSON.parse(body);
     } catch {
-      res.writeHead(400);
-      res.end('Invalid JSON');
+      sendClientError(res, clientProtocol, 400, 'Invalid JSON', 'invalid_request_error');
       return;
     }
 
     const modelName = parsed.model || '';
+    if (clientProtocol === 'anthropic') {
+      const documentIssue = anthropicDocumentIssue(parsed.messages);
+      if (documentIssue) {
+        sendClientError(res, 'anthropic', 400, documentIssue, 'invalid_request_error');
+        recordClientResult(false);
+        return;
+      }
+    }
     // 诊断：记录客户端真实发来的字段。排查「直连上游正常、经代理就失败」的请求改写问题
     // （sanitizeBody 是白名单式重写，游戏多发的字段会被静默丢弃，必须能看见丢了什么）
     {
-      const keep = new Set(['model', 'messages', 'system', 'stream', 'stream_options', 'temperature', 'top_p',
+      const chatKeep = new Set(['model', 'messages', 'system', 'stream', 'stream_options', 'temperature', 'top_p',
         'stop', 'presence_penalty', 'frequency_penalty', 'max_tokens', 'max_completion_tokens', 'tools', 'tool_choice',
         'response_format', 'stop_sequences']);
+      const responsesKeep = new Set(['model', 'input', 'instructions', 'stream', 'store', 'include', 'reasoning',
+        'max_output_tokens', 'temperature', 'top_p', 'tools', 'tool_choice', 'text', 'metadata', 'previous_response_id',
+        'prompt_cache_key', 'truncation', 'user']);
+      const anthropicKeep = new Set(['model', 'messages', 'system', 'stream', 'max_tokens', 'temperature', 'top_p',
+        'stop_sequences', 'tools', 'tool_choice', 'metadata', 'thinking']);
+      const keep = clientProtocol === 'responses' ? responsesKeep : clientProtocol === 'anthropic' ? anthropicKeep : chatKeep;
       const scalars = Object.keys(parsed)
         .filter(k => k !== 'messages' && k !== 'tools' && k !== 'system')
         .map(k => `${k}=${typeof parsed[k] === 'object' ? JSON.stringify(parsed[k]).slice(0, 80) : String(parsed[k]).slice(0, 40)}`);
@@ -2059,13 +2262,7 @@ server = http.createServer((req, res) => {
     if (rawList.length === 0) {
       const available = availableModels();
       const preview = available.slice(0, 20).join(', ') + (available.length > 20 ? ` …（共 ${available.length} 个）` : '');
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
-        error: {
-          message: `模型 "${modelName}" 未找到。可用: ${preview}`,
-          type: 'model_not_found',
-        }
-      }));
+      sendClientError(res, clientProtocol, 404, `模型 "${modelName}" 未找到。可用: ${preview}`, 'model_not_found');
       recordClientResult(false);
       return;
     }
@@ -2081,13 +2278,7 @@ server = http.createServer((req, res) => {
         return `${c.provider}(${p.rpm ? p.rpm + '/分' : ''}${p.rps ? (p.rpm ? ' ' : '') + p.rps + '/秒' : ''})`;
       }).join('、');
       console.log(`  ⏸️ ${modelName}: 所有候选站均达限速上限 [${limits}]，本轮不再硬打`);
-      res.writeHead(429, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
-        error: {
-          message: `模型 "${modelName}" 的所有站均已达限速上限 [${limits}]，请稍后重试`,
-          type: 'rate_limit_exceeded',
-        }
-      }));
+      sendClientError(res, clientProtocol, 429, `模型 "${modelName}" 的所有站均已达限速上限 [${limits}]，请稍后重试`, 'rate_limit_exceeded');
       recordClientResult(false);
       return;
     }
@@ -2096,12 +2287,20 @@ server = http.createServer((req, res) => {
       const clientStream = parsed.stream === true; // 客户端真实请求类型（失败时也要如实记录，别写死 false）
       // Responses 协议站：无论客户端走哪个入口，一律按 Responses 协议转发（该站不认 Chat Completions）
       const isResponses = cand.config.api === 'responses';
+      if (!isResponses && clientProtocol === 'anthropic' && anthropicHasBinaryDocument(parsed.messages)) {
+        lastError = {
+          statusCode: 400,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ error: { message: 'File documents require a Responses provider', type: 'unsupported_content' } }),
+        };
+        continue;
+      }
       let upPath = upstreamPath;
       let targetBody;
       if (isResponses) {
         upPath = '/v1/responses';
-        targetBody = JSON.stringify(sanitizeResponsesBody(parsed, cand.realModel));
-      } else if (upstreamPath === '/v1/responses') {
+        targetBody = JSON.stringify(sanitizeResponsesBody(parsed, cand.realModel, clientProtocol));
+      } else if (clientProtocol === 'responses') {
         // 站是 Chat 协议、客户端却发了 Responses：没有转换垫片（用户选 A 案，不做双向转换）——直接 400 讲清楚
         console.log(`  ✗ ${cand.provider} 不支持 Responses 协议（客户端走了 /v1/responses，该站只有 Chat Completions）`);
         lastError = {
@@ -2111,7 +2310,8 @@ server = http.createServer((req, res) => {
         };
         continue;
       } else {
-        targetBody = JSON.stringify(sanitizeBody(parsed, cand.realModel, cand.config.passthroughExtras === true));
+        const chatRequest = clientProtocol === 'anthropic' ? anthropicRequestToChat(parsed) : parsed;
+        targetBody = JSON.stringify(sanitizeBody(chatRequest, cand.realModel, cand.config.passthroughExtras === true));
       }
       const opts = buildOptions(cand, upPath, targetBody);
       const aliasNote = cand.realModel !== modelName ? ` (${modelName} → ${cand.realModel})` : '';
@@ -2135,15 +2335,14 @@ server = http.createServer((req, res) => {
     markProviderSuccess(cand.provider);
     markModelSuccess(modelName);
     console.log(`  ✅ ${cand.provider} [stream] model=${modelName}`);
-    recordClientResult(true);
-    // 进入流分支 = 上游已 200 且 content-type 是 event-stream：按 SSE 下发（上游偶尔不给 ct 也照样发）
-    // 例外：Chat 客户端的非流式请求要先聚合，此时不发头（等收尾时按 JSON 一次性返回）
-    const willAggregate = isResponses && upstreamPath !== '/v1/responses' && clientStream === false;
-    if (!willAggregate) {
-      res.writeHead(result.statusCode, isResponses
-        ? { ...result.headers, 'Content-Type': 'text/event-stream; charset=utf-8' }
-        : result.headers);
-    }
+      // 例外：非流式客户端 → 强制流式 Responses 上游：先聚合，最终按客户端协议一次性返回。
+      const willAggregate = isResponses && clientStream === false;
+      if (!willAggregate) {
+        const rawProtocol = (isResponses && clientProtocol === 'responses') || (!isResponses && clientProtocol === 'chat');
+        res.writeHead(result.statusCode, rawProtocol
+          ? result.headers
+          : { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive' });
+      }
     const stream = result.stream;
     // 流式 usage 解析：只保留尾部 chunk，在流结束时解析一次（避免每个 chunk 全量扫描占满主线程，
     // opus/thinking 等长流会产生海量 chunk，逐块扫描会拖垮主线程导致健康检查超时误判僵尸）
@@ -2196,34 +2395,90 @@ server = http.createServer((req, res) => {
       const u = parseUsageObjectFromTail();
       if (u) recordStreamTokens(cand.provider, modelName, u);
     }
-    // 流式延迟 = 完整流式时长（end 或客户端断开 close 都记录，只记一次）
+    // 流式结束状态会由 Responses terminal event 或 Chat 的 finish_reason/[DONE] 设置
+    let terminalState = 'pending';
+    let terminalError = '';
     let streamRecorded = false;
     const recordStream = () => {
       if (streamRecorded) return;
       streamRecorded = true;
       try { parseUsageFromTail(); } catch (e) {}
-      recordAttempt(modelName, cand.provider, Date.now() - t0, 200, true, true, null);
-      if (isResponses) return; // Chat 的 finish_reason 判据在 Responses 协议里不存在
-      // 终判依据：finish_reason=length 说明输出被上游上限截断（游戏侧多半就是因此判失败）
-      const frs = usageTail.match(/"finish_reason"\s*:\s*"([^"]+)"/g) || [];
-      const lastFr = frs.length ? frs[frs.length - 1].replace(/^.*"([^"]+)"$/, '$1') : '';
-      console.log(`  🏁 ${cand.provider} [stream 结束] finish=${lastFr || '?'}`);
+      if (terminalState === 'pending') terminalState = 'incomplete';
+      const succeeded = terminalState === 'completed';
+      recordAttempt(modelName, cand.provider, Date.now() - t0, succeeded ? 200 : 502, succeeded, clientStream, null);
+      recordClientResult(succeeded);
+      if (!isResponses && clientProtocol === 'chat') {
+        const frs = usageTail.match(/"finish_reason"\s*:\s*"([^"]+)"/g) || [];
+        const lastFr = frs.length ? frs[frs.length - 1].replace(/^.*"([^"]+)"$/, '$1') : '';
+        console.log(`  🏁 ${cand.provider} [stream 结束] finish=${lastFr || '?'}`);
+      }
     };
-    stream.on('end', recordStream);
-    stream.on('close', recordStream);
-    // Responses 协议站：客户端发的是 Responses 就原样透传（ZCode/Codex 的路由入口）；
-    // 客户端发的是 Chat Completions 才把上游 Responses 事件转成 chat.completion.chunk（选 A 案的最小垫片）
-    const rawPassthrough = upstreamPath === '/v1/responses';
+    // Preserve native protocol when client and provider use same wire API.
+    const rawPassthrough = (isResponses && clientProtocol === 'responses' && clientStream) || (!isResponses && clientProtocol === 'chat');
+    const endRawStreamWithError = (message) => {
+      if (res.writableEnded || res.destroyed) return;
+      stream.unpipe(res);
+      const error = { message: String(message || '上游流意外中断'), type: 'proxy_error' };
+      if (clientProtocol === 'responses') {
+        res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error })}\n\n`);
+      } else {
+        res.write(`data: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`);
+      }
+      res.end();
+    };
+    let responsesFinal = null;
     const replyModel = modelName;
+    const anthropicToolDelta = (rec, fragment, includeHead) => {
+      anthropicStart();
+      let block = anthropicTools.get(rec.index);
+      if (!block) {
+        block = { index: anthropicBlockSeq++, id: rec.id, name: rec.name };
+        anthropicTools.set(rec.index, block);
+        anthropicEvent('content_block_start', { type: 'content_block_start', index: block.index, content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} } });
+      }
+      if (fragment) anthropicEvent('content_block_delta', { type: 'content_block_delta', index: block.index, delta: { type: 'input_json_delta', partial_json: fragment } });
+    };
+    const finishAnthropic = (reason, usage) => {
+      anthropicStart();
+      if (anthropicTextIndex !== null) anthropicEvent('content_block_stop', { type: 'content_block_stop', index: anthropicTextIndex });
+      for (const block of anthropicTools.values()) anthropicEvent('content_block_stop', { type: 'content_block_stop', index: block.index });
+      const u = usage || anthropicUsage;
+      anthropicEvent('message_delta', { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: null }, usage: u });
+      anthropicEvent('message_stop', { type: 'message_stop' });
+      if (!res.writableEnded && !res.destroyed) res.end();
+    };
     const chatId = `chatcmpl-${Date.now().toString(36)}`;
+    const anthropicId = `msg_${Date.now().toString(36)}`;
+    let anthropicStarted = false;
+    let anthropicTextIndex = null;
+    let anthropicBlockSeq = 0;
+    const anthropicTools = new Map();
+    let anthropicUsage = { input_tokens: 0, output_tokens: 0 };
+    let anthropicStopReason = 'end_turn';
+    const anthropicEvent = (event, data) => {
+      if (!res.writableEnded && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    const anthropicStart = () => {
+      if (anthropicStarted) return;
+      anthropicStarted = true;
+      anthropicEvent('message_start', { type: 'message_start', message: { id: anthropicId, type: 'message', role: 'assistant', content: [], model: modelName, stop_reason: null, stop_sequence: null, usage: { ...anthropicUsage } } });
+    };
+    const anthropicText = (text) => {
+      anthropicStart();
+      if (anthropicTextIndex === null) {
+        anthropicTextIndex = anthropicBlockSeq++;
+        anthropicEvent('content_block_start', { type: 'content_block_start', index: anthropicTextIndex, content_block: { type: 'text', text: '' } });
+      }
+      anthropicEvent('content_block_delta', { type: 'content_block_delta', index: anthropicTextIndex, delta: { type: 'text_delta', text } });
+    };
     const sseWrite = (obj) => {
       if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(obj)}\n\n`);
     };
     let chatSentRole = false;
     let finalized = false;   // 收尾只做一次（response.completed 与 stream close 都会触发）
     let upstreamDone = false; // 上游正常结束（而非客户端提前断开）
-    // Chat 客户端要非流式、站却只给流式：把事件聚合成一个标准 chat.completion JSON 再返回
-    const aggregate = !rawPassthrough && !clientStream;
+    // Chat/Anthropic stream:false → Responses-only upstream is aggregated and serialized to the client protocol.
+    const aggregate = isResponses && clientStream === false;
     const aggText = [];
     const aggReasoning = [];
     const toolByItem = new Map(); // Responses item_id → { index, id, name, args }
@@ -2234,6 +2489,10 @@ server = http.createServer((req, res) => {
         let tc = aggToolCalls[rec.index];
         if (!tc) { tc = aggToolCalls[rec.index] = { id: rec.id, type: 'function', function: { name: rec.name, arguments: '' } }; }
         tc.function.arguments += argsFragment;
+        return;
+      }
+      if (clientProtocol === 'anthropic') {
+        anthropicToolDelta(rec, argsFragment, includeHead);
         return;
       }
       if (!chatSentRole) { // 首个 chunk 必须是 role，否则部分客户端不认后续 tool_calls
@@ -2253,15 +2512,20 @@ server = http.createServer((req, res) => {
     };
     const registerTool = (item) => {
       if (!item) return null;
-      const rec = { index: toolSeq++, id: item.call_id || item.id || `call_${toolSeq}`, name: item.name || '', args: '' };
+      const initialArgs = item.arguments || '';
+      const rec = { index: toolSeq++, id: item.call_id || item.id || `call_${toolSeq}`, name: item.name || '', args: initialArgs };
       toolByItem.set(item.id || rec.id, rec);
-      toolCallDelta(rec, item.arguments || '', true);
+      toolCallDelta(rec, initialArgs, true);
       return rec;
     };
     const chatDelta = (delta, finish) => {
       if (aggregate) { // 非流式客户端：只收集内容，不写 SSE
         if (typeof delta.content === 'string') aggText.push(delta.content);
         if (typeof delta.reasoning_content === 'string') aggReasoning.push(delta.reasoning_content);
+        return;
+      }
+      if (clientProtocol === 'anthropic') {
+        if (typeof delta.content === 'string' && delta.content) anthropicText(delta.content);
         return;
       }
       if (!chatSentRole) {
@@ -2277,21 +2541,48 @@ server = http.createServer((req, res) => {
       if (finalized || rawPassthrough) return;
       finalized = true;
       const u = parseResponsesUsageFromTail(responsesTail);
-      const hasTools = aggToolCalls.length > 0 || toolByItem.size > 0;
-      const finish = hasTools ? 'tool_calls' : 'stop';
+      const hasTools = aggToolCalls.length > 0 || toolByItem.size > 0 || anthropicTools.size > 0;
+      const finish = terminalState === 'incomplete' ? 'length' : hasTools ? 'tool_calls' : 'stop';
+      const stopReason = terminalState === 'incomplete' ? 'max_tokens' : hasTools ? 'tool_use' : 'end_turn';
+      if (terminalState === 'failed') {
+        const message = terminalError || '上游 Responses 流失败';
+        if (aggregate) {
+          if (!res.headersSent) sendJSON(res, 502, clientProtocol === 'anthropic' ? anthropicError(502, message) : { error: { message, type: 'upstream_error' } });
+        } else if (clientProtocol === 'anthropic') {
+          anthropicEvent('error', anthropicError(502, message));
+          if (!res.writableEnded) res.end();
+        } else {
+          sseWrite({ error: { message, type: 'upstream_error' } });
+          if (!res.writableEnded && !res.destroyed) res.end();
+        }
+        return;
+      }
       if (aggregate) {
         if (res.writableEnded || res.destroyed) return;
+        if (clientProtocol === 'responses') {
+          const response = responsesFinal || { object: 'response', model: replyModel, status: terminalState, output: [], usage: u || undefined };
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(response));
+          return;
+        }
         const msg = { role: 'assistant', content: aggText.join('') };
         if (aggReasoning.length) msg.reasoning_content = aggReasoning.join('');
         const calls = aggToolCalls.filter(Boolean);
         if (calls.length) msg.tool_calls = calls;
-        const body = {
-          id: chatId, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: replyModel,
-          choices: [{ index: 0, message: msg, finish_reason: finish }],
-        };
-        if (u) body.usage = u;
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(body));
+        const usage = u || { prompt_tokens: 0, completion_tokens: 0 };
+        const chat = { id: chatId, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: replyModel, choices: [{ index: 0, message: msg, finish_reason: finish }], usage };
+        if (clientProtocol === 'anthropic') {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(anthropicMessageFromChat(chat, replyModel, anthropicId)));
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(chat));
+        }
+        return;
+      }
+      if (clientProtocol === 'anthropic') {
+        const au = u ? responsesUsageToAnthropic(u) : anthropicUsage;
+        finishAnthropic(stopReason, au);
         return;
       }
       if (upstreamDone && !chatSentRole) chatDelta({ content: '' });
@@ -2301,52 +2592,159 @@ server = http.createServer((req, res) => {
       if (!res.writableEnded && !res.destroyed) res.end();
     };
     const transformResponsesStream = () => {
-      let buf = '';
-      let curEvent = '';
-      stream.on('data', (chunk) => {
-        buf += chunk.toString('utf8');
-        let nl;
-        while ((nl = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, nl).replace(/\r$/, '');
-          buf = buf.slice(nl + 1);
-          if (line.startsWith('event:')) { curEvent = line.slice(6).trim(); continue; }
-          if (!line.startsWith('data:')) continue;
-          const data = line.slice(5).trim();
-          if (!data || data === '[DONE]') continue;
-          let ev;
-          try { ev = JSON.parse(data); } catch (e) { continue; }
-          const type = ev.type || curEvent;
-          if (type === 'response.output_text.delta' && typeof ev.delta === 'string' && ev.delta) {
-            chatDelta({ content: ev.delta });
-          } else if (type === 'response.reasoning_summary_text.delta' && typeof ev.delta === 'string' && ev.delta) {
-            chatDelta({ reasoning_content: ev.delta });
-          } else if (type === 'response.output_item.added' && ev.item && ev.item.type === 'function_call') {
-            registerTool(ev.item); // 工具调用开始：先发 tool_calls 头部（id/name）
-          } else if (type === 'response.function_call_arguments.delta' && typeof ev.delta === 'string' && ev.delta) {
-            const rec = toolByItem.get(ev.item_id);
-            if (rec) { rec.args += ev.delta; toolCallDelta(rec, ev.delta, false); }
-          } else if (type === 'response.output_item.done' && ev.item && ev.item.type === 'function_call') {
-            // 兜底：上游没发 arguments.delta、只在 done 里带完整参数时补一次
-            let rec = toolByItem.get(ev.item.id);
-            if (!rec) rec = registerTool(ev.item);
-            else if (!rec.args && ev.item.arguments) { rec.args = ev.item.arguments; toolCallDelta(rec, ev.item.arguments, false); }
-          } else if (type === 'response.completed' || type === 'response.incomplete') {
-            finalizeResponsesStream();
-          } else if (type === 'response.failed' || type === 'error') {
-            const msg = (ev.response && ev.response.error && ev.response.error.message) || ev.message || '上游返回错误';
-            sseWrite({ error: { message: msg, type: 'upstream_error' } });
-            finalizeResponsesStream();
-          }
+      const parser = createSseParser(({ event, data }) => {
+        if (data === '[DONE]') return;
+        let ev;
+        try { ev = JSON.parse(data); } catch (e) { return; }
+        const type = ev.type || event;
+        if (type === 'response.output_text.delta' && typeof ev.delta === 'string' && ev.delta) {
+          if (aggregate) chatDelta({ content: ev.delta });
+          else if (clientProtocol === 'anthropic') anthropicText(ev.delta);
+          else chatDelta({ content: ev.delta });
+        } else if (type === 'response.reasoning_summary_text.delta' && typeof ev.delta === 'string' && ev.delta) {
+          if (clientProtocol === 'anthropic') return; // never expose model reasoning as user-facing Claude text
+          chatDelta({ reasoning_content: ev.delta });
+        } else if (type === 'response.output_item.added' && ev.item && ev.item.type === 'function_call') {
+          registerTool(ev.item);
+        } else if (type === 'response.function_call_arguments.delta' && typeof ev.delta === 'string' && ev.delta) {
+          const rec = toolByItem.get(ev.item_id);
+          if (rec) { rec.args += ev.delta; toolCallDelta(rec, ev.delta, false); }
+        } else if (type === 'response.output_item.done' && ev.item && ev.item.type === 'function_call') {
+          let rec = toolByItem.get(ev.item.id);
+          if (!rec) rec = registerTool(ev.item);
+          else if (!rec.args && ev.item.arguments) { rec.args = ev.item.arguments; toolCallDelta(rec, ev.item.arguments, false); }
+        } else if (type === 'response.completed') {
+          terminalState = 'completed';
+          responsesFinal = ev.response || responsesFinal;
+          const u = ev.response && ev.response.usage;
+          if (u) anthropicUsage = responsesUsageToAnthropic({ prompt_tokens: u.input_tokens, completion_tokens: u.output_tokens });
+          finalizeResponsesStream();
+        } else if (type === 'response.incomplete') {
+          terminalState = 'incomplete';
+          responsesFinal = ev.response || responsesFinal;
+          const u = ev.response && ev.response.usage;
+          if (u) anthropicUsage = responsesUsageToAnthropic({ prompt_tokens: u.input_tokens, completion_tokens: u.output_tokens });
+          finalizeResponsesStream();
+        } else if (type === 'response.failed' || type === 'error') {
+          terminalState = 'failed';
+          responsesFinal = ev.response || responsesFinal;
+          terminalError = (ev.response && ev.response.error && ev.response.error.message) || (ev.error && ev.error.message) || ev.message || '上游返回错误';
+          finalizeResponsesStream();
         }
+      }, StringDecoder);
+      stream.on('data', chunk => parser.push(chunk));
+      stream.on('end', () => parser.end());
+    };
+    const transformChatToAnthropic = () => {
+      const parser = createSseParser(({ data }) => {
+        if (data === '[DONE]') {
+          if (terminalState === 'pending') terminalState = 'completed';
+          finishAnthropic(anthropicStopReason, anthropicUsage);
+          return;
+        }
+        let ev;
+        try { ev = JSON.parse(data); } catch (e) { return; }
+        if (ev.error) {
+          terminalState = 'failed';
+          terminalError = ev.error.message || '上游 Chat 流失败';
+          anthropicEvent('error', anthropicError(502, terminalError));
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (ev.usage) {
+          anthropicUsage = { input_tokens: ev.usage.prompt_tokens || 0, output_tokens: ev.usage.completion_tokens || 0 };
+          return;
+        }
+        const choice = ev.choices && ev.choices[0];
+        if (!choice) return;
+        const delta = choice.delta || {};
+        if (typeof delta.content === 'string' && delta.content) anthropicText(delta.content);
+        for (const tc of delta.tool_calls || []) {
+          const index = Number(tc.index) || 0;
+          let rec = toolByItem.get(`chat-${index}`);
+          if (!rec) {
+            rec = { index, id: tc.id || `toolu_${index}`, name: (tc.function && tc.function.name) || '', args: '' };
+            toolByItem.set(`chat-${index}`, rec);
+          }
+          if (tc.id) rec.id = tc.id;
+          if (tc.function && tc.function.name) rec.name = tc.function.name;
+          const fragment = tc.function && tc.function.arguments || '';
+          if (fragment) { rec.args += fragment; anthropicToolDelta(rec, fragment, !anthropicTools.has(index)); }
+          else if (!anthropicTools.has(index) && rec.name) anthropicToolDelta(rec, '', true);
+        }
+        if (choice.finish_reason) {
+          terminalState = choice.finish_reason === 'length' ? 'incomplete' : 'completed';
+          anthropicStopReason = choice.finish_reason === 'tool_calls' ? 'tool_use' : choice.finish_reason === 'length' ? 'max_tokens' : 'end_turn';
+        }
+      }, StringDecoder);
+      stream.on('data', chunk => parser.push(chunk));
+      stream.on('end', () => {
+        parser.end();
+        if (terminalState === 'pending') {
+          terminalState = 'incomplete';
+          anthropicStopReason = 'max_tokens';
+        }
+        if (!res.writableEnded && !res.destroyed) finishAnthropic(anthropicStopReason, anthropicUsage);
       });
     };
-    // 上游正常结束：标记后收尾（Responses 事件流可能没发 response.completed，兜底一次）
-    stream.on('end', () => { upstreamDone = true; finalizeResponsesStream(); });
+    const monitorRawStream = () => {
+      const parser = createSseParser(({ event, data }) => {
+        if (data === '[DONE]') { terminalState = 'completed'; return; }
+        let ev;
+        try { ev = JSON.parse(data); } catch (e) { return; }
+        const type = ev.type || event;
+        if (type === 'response.completed') { terminalState = 'completed'; responsesFinal = ev.response || responsesFinal; }
+        else if (type === 'response.incomplete') { terminalState = 'incomplete'; responsesFinal = ev.response || responsesFinal; }
+        else if (type === 'response.failed' || type === 'error') { terminalState = 'failed'; responsesFinal = ev.response || responsesFinal; terminalError = (ev.response && ev.response.error && ev.response.error.message) || ev.message || '上游流失败'; }
+        const choice = ev.choices && ev.choices[0];
+        if (choice && choice.finish_reason) terminalState = choice.finish_reason === 'length' ? 'incomplete' : 'completed';
+      }, StringDecoder);
+      stream.on('data', chunk => parser.push(chunk));
+      stream.on('end', () => parser.end());
+    };
     if (rawPassthrough) {
-      stream.pipe(res); // 客户端自己就说 Responses：原样透传，一个字节都不改
+      monitorRawStream();
+      stream.pipe(res);
+    } else if (isResponses) {
+      transformResponsesStream();
+    } else if (clientProtocol === 'anthropic') {
+      transformChatToAnthropic();
     } else {
-      transformResponsesStream(); // Chat 客户端：把 Responses 事件转成 chat.completion.chunk
+      stream.pipe(res);
     }
+    // Parsers must see the final partial SSE frame first; then any missing terminal frame is classified incomplete.
+    stream.on('end', () => {
+      upstreamDone = true;
+      if (terminalState === 'pending') {
+        terminalState = 'incomplete';
+        if (isResponses && !rawPassthrough) finalizeResponsesStream();
+        else if (!isResponses && clientProtocol === 'anthropic') finishAnthropic('max_tokens', anthropicUsage);
+      } else if (isResponses && !rawPassthrough) {
+        finalizeResponsesStream();
+      }
+    });
+    stream.on('end', recordStream);
+    stream.on('close', () => {
+      if (streamRecorded) return;
+      if (terminalState === 'pending') terminalState = 'incomplete';
+      recordStream();
+      if (rawPassthrough) {
+        if (terminalState === 'incomplete') endRawStreamWithError('上游流未正常结束');
+        else if (!res.writableEnded && !res.destroyed) res.end();
+      } else if (isResponses) finalizeResponsesStream();
+      else if (clientProtocol === 'anthropic' && !res.writableEnded && !res.destroyed) finishAnthropic('max_tokens', anthropicUsage);
+    });
+    stream.on('error', (err) => {
+      terminalState = 'failed';
+      terminalError = err.message || '上游流中断';
+      recordStream();
+      if (rawPassthrough) endRawStreamWithError(terminalError);
+      else if (isResponses) finalizeResponsesStream();
+      else if (clientProtocol === 'anthropic' && !res.writableEnded && !res.destroyed) {
+        anthropicEvent('error', anthropicError(502, terminalError));
+        res.end();
+      }
+    });
     // 客户端断开 → 销毁上游连接（修复连接泄漏挤爆连接池的问题）
     res.on('close', () => {
       if (!stream.destroyed) stream.destroy();
@@ -2401,8 +2799,21 @@ server = http.createServer((req, res) => {
           const hasTool = !!(ch.message && ch.message.tool_calls && ch.message.tool_calls.length);
           console.log(`  🏁 ${cand.provider} [${result.statusCode}] finish=${ch.finish_reason || '?'} 输出=${content.length}字${hasTool ? ' 含tool_calls' : ''}`);
         } catch (e) { console.log(`  🏁 ${cand.provider} [${result.statusCode}] 响应非 JSON（${e.message}）`); }
-        res.writeHead(result.statusCode, result.headers);
-        res.end(result.body);
+        if (clientProtocol === 'anthropic') {
+          let chat;
+          try { chat = JSON.parse(result.body); } catch (e) { chat = null; }
+          if (!chat || !chat.choices) {
+            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(anthropicError(502, '上游 Chat 响应格式无效')));
+            recordClientResult(false);
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify(anthropicMessageFromChat(chat, modelName)));
+        } else {
+          res.writeHead(result.statusCode, result.headers);
+          res.end(result.body);
+        }
         recordClientResult(true);
         // 非流式：拿不到真实的 TTFT（整块一次返回），TTFT 记 null；TPS = 输出 token ÷ 总用时
         {
@@ -2431,8 +2842,8 @@ server = http.createServer((req, res) => {
       }
 
       console.log(`  ⚠️ ${cand.provider} [${result.statusCode}] 不可转移错误，原样返回`);
-      res.writeHead(result.statusCode, result.headers);
-      res.end(result.body);
+      if (clientProtocol === 'anthropic') sendClientError(res, 'anthropic', result.statusCode, extractUpstreamErrorMessage(result.body));
+      else { res.writeHead(result.statusCode, result.headers); res.end(result.body); }
       recordClientResult(result.statusCode < 500);
       return;
     }
@@ -2440,13 +2851,20 @@ server = http.createServer((req, res) => {
     console.log(`  💥 所有provider都失败 (尝试了${sendable.length}个)`);
     recordClientResult(false);
     if (lastError) {
-      res.writeHead(lastError.statusCode, lastError.headers);
-      res.end(lastError.body);
+      if (clientProtocol === 'anthropic') sendClientError(res, 'anthropic', lastError.statusCode, extractUpstreamErrorMessage(lastError.body));
+      else { res.writeHead(lastError.statusCode, lastError.headers); res.end(lastError.body); }
     } else {
-      res.writeHead(502, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: 'all providers failed', type: 'proxy_error' } }));
+      sendClientError(res, clientProtocol, 502, 'all providers failed', 'proxy_error');
     }
-    } catch (e) { console.log('! 请求处理异常:', e.message); }
+    } catch (e) {
+      console.log('! 请求处理异常:', e.message);
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          if (res.headersSent) res.end();
+          else sendClientError(res, clientProtocol, 500, 'Internal proxy error', 'proxy_error');
+        } catch (sendError) { console.log('! 异常响应失败:', sendError.message); }
+      }
+    }
   });
 });
 

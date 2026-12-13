@@ -4,6 +4,7 @@
     "baseUrl": "https://api.example.com/v1",
     "key": "sk-your-api-key",
     "models": ["model-a", "model-b"],
-    "aliases": { "gpt": "model-a" }
+    "aliases": { "gpt": "model-a" },
+    "api": "chat"
   }
 ]

@@ -324,6 +324,7 @@ function renderProvidersTable() {
     const statusTag = p.enabled === false
       ? (p.disabledBy === 'auto' ? ' <span class="tag tag-bad">已踢出</span>' : p.disabledBy === 'quota' ? ' <span class="tag tag-warn">限流停用</span>' : ' <span class="tag tag-muted">已停用</span>')
       : '';
+    const apiTag = p.api === 'responses' ? ' <span class="tag tag-warn">Responses</span>' : ' <span class="tag tag-muted">Chat</span>';
     const insecure = /^http:\/\//.test(p.baseUrl) ? ' ⚠️<span class="hint">明文</span>' : '';
     const stProv = (status && status.providers.find(x => x.name === p.name)) || {};
     // 限速上限 + 当前占用（每秒/每分钟；未配置=不限）
@@ -344,7 +345,7 @@ function renderProvidersTable() {
     return `<tr draggable="true" data-row="${escapeHtml(p.name)}">
       <td class="drag-col" title="拖动此行调整顺序"><span class="drag-handle">⠿</span></td>
       <td>${pi2 + 1}</td>
-      <td><b>${escapeHtml(p.name)}</b>${statusTag}</td>
+      <td><b>${escapeHtml(p.name)}</b>${apiTag}${statusTag}</td>
       <td class="wrap mono">${escapeHtml(p.baseUrl)}${insecure}</td>
       <td>${p.models.length}</td>
       <td>${rpsCell}</td>
@@ -528,6 +529,7 @@ function openProviderModal(name) {
     <div class="form-grid">
       <label>站名（唯一标识）<input id="fName" value="${p ? escapeHtml(p.name) : ''}" placeholder="如 myapi"></label>
       <label>Base URL<input id="fBase" value="${p ? escapeHtml(p.baseUrl) : ''}" placeholder="https://api.example.com（可不带 /v1）"></label>
+      <label>上游协议<select id="fApi"><option value="chat" ${!p || p.api !== 'responses' ? 'selected' : ''}>Chat Completions（默认）</option><option value="responses" ${p && p.api === 'responses' ? 'selected' : ''}>Responses（Codex 协议）</option></select><span class="hint">只接受 Responses 的站（如 jarvisai.to）选 Responses；代理会自动适配客户端格式。</span></label>
       <label>API Key<input id="fKey" type="password" placeholder="${p ? '留空保持不变（当前 ' + escapeHtml(p.key) + '）' : 'sk-...'}"></label>
       <label>模型列表（每行一个）
         <textarea id="fModels" rows="6" placeholder="每行一个模型名，或点下方按钮自动获取">${p ? p.models.join('\n') : ''}</textarea>
@@ -621,6 +623,7 @@ function openProviderModal(name) {
     const item = {
       name: $('#fName').value.trim(),
       baseUrl: $('#fBase').value.trim().replace(/\/+$/, ''),
+      api: $('#fApi').value,
       key: $('#fKey').value.trim(),
       models: $('#fModels').value.split('\n').map(s => s.trim()).filter(Boolean),
       aliases,
@@ -1326,6 +1329,7 @@ async function addProposals(ops) {
       </div>
       <div class="p-body">
         ${p.baseUrl ? `<div>地址：<span class="mono">${escapeHtml(p.baseUrl)}</span></div>` : ''}
+        ${p.api ? `<div>上游协议：<span class="chip">${escapeHtml(p.api)}</span></div>` : ''}
         ${p.key ? `<div>key：<span class="mono">${escapeHtml(p.key)}</span>（应用时自动回填真实值）</div>` : ''}
         ${models.length ? `<div style="margin-top:6px">模型（${models.length} 个，可取消勾选）：</div><div class="model-checks">${modelChecks}</div>` : ''}
         ${p.aliases && Object.keys(p.aliases).length ? `<div style="margin-top:6px">别名：${Object.entries(p.aliases).map(([k, v]) => `<span class="chip">${escapeHtml(k)} → ${escapeHtml(v)}</span>`).join('')}</div>` : ''}
@@ -1347,7 +1351,7 @@ async function addProposals(ops) {
   }
 }
 function diffSummary(oldP, newP) {
-  const fields = ['baseUrl', 'enabled'];
+  const fields = ['baseUrl', 'api', 'enabled'];
   const lines = [];
   for (const f of fields) {
     if (newP[f] !== undefined && String(oldP[f]) !== String(newP[f])) {
