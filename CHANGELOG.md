@@ -2,6 +2,61 @@
 
 本文件记录 One-Relay 的重要变更，最新在前。更详细的设计说明见 [docs/DESIGN.md](docs/DESIGN.md)。
 
+## 2026-12-14
+
+### 支持只跑 Responses 协议的站（如 gtp / jarvisai.to 的 gpt-6.3-astra）
+
+> 背景：`jarvisai.to` 明确只接受 Codex 用的 Responses 接口（`/v1/responses` + `wire_api="responses"`），且**强制流式**；打 `/v1/chat/completions` 直接 404 `unsupported_endpoint`，非流式则 400 `stream_required`。此前该模型经代理完全不可用。
+
+**问题根因（两个，第二个是关键）**：
+1. 代理只会转发 `/v1/chat/completions` → 调 gpt-6.3-astra 一律 404。
+2. **请求体被按 Chat 白名单重写**：客户端发 `/v1/responses` 时，`sanitizeBody` 把 `input`/`store`/`include`/`reasoning`/`max_output_tokens` 全部当"多余字段"丢掉，发给上游只剩 93B 空壳 → 上游只能回 400。日志里表现为 `⚠️被丢弃字段: input,store,include,reasoning,max_output_tokens`。
+
+**改动**：
+- **provider 新增 `"api": "responses"` 标记**（`loadProviders` 读到 `config.api`）：配了它的站一律按 Responses 协议转发，与客户端走哪个入口无关。
+- **新增 `sanitizeResponsesBody`**：与 Chat 白名单相反——先原样复制全部字段，只改写必须改的（模型名、stream 强制 true、reasoning effort）。`effort:"none"/"minimal"` 会被 gpt-6.3-astra 拒绝 → 统一映射 `low`；合法值仅 `low/medium/high/xhigh/max`。
+- **Chat ↔ Responses 垫片（最小组件，用户选 A 案）**：
+  - 输入：Chat 的 `messages` → `input`；`system` 提到首条；`max_tokens/max_completion_tokens` → `max_output_tokens`；OpenAI `{type:function,function:{…}}` 工具拍平成 Responses 扁平工具。
+  - **工具链双向转换**：`assistant.tool_calls` → `{type:"function_call",call_id,name,arguments}` 项；`role:"tool"` → `{type:"function_call_output",call_id,output}` 项。**不做这层的话多轮工具调用第二轮会被上游当普通文字**（实测上游不报错但也不当工具结果）。
+  - 输出：`response.output_text.delta` → `choices[].delta.content`；`response.reasoning_summary_text.delta` → `reasoning_content`；`response.function_call_arguments.delta` → `tool_calls` 分片（`finish_reason:"tool_calls"`）；`response.completed` 收尾 + usage。
+  - Chat 客户端发 `stream:false` 时（上游仍强制流式）→ 把事件聚合成一个标准 `chat.completion` JSON 返回，不再吐 SSE。
+  - 客户端本来就发 `/v1/responses` → **一个字节不改原样透传**。
+- **反向提示**：Chat-only 站收到 `/v1/responses` 时不再无谓重试，直接 400 讲清 `站 X 只支持 Chat Completions`。
+- **usage 归一**：`parseResponsesUsageFromTail` 把 `input_tokens/output_tokens/cached_tokens` 转成 Chat 口径，悬浮窗 TTFT/TPS 与统计表照常工作。
+
+**实测**（本机，gtp 站）：
+| 入口 | 结果 |
+|---|---|
+| `/v1/responses` + stream | 200 透传，`OK` |
+| `/v1/chat/completions` + stream | 200，转成 chat chunk，`OK` |
+| `/v1/chat/completions` + 非流式 | 200，聚合 JSON + usage |
+| Chat + tools | `finish_reason:"tool_calls"`，参数分片完整 |
+| 工具回填第二轮 | 模型正确读取 `22C sunny` 并作答 |
+| Chat-only 站收到 `/v1/responses` | 400 明确提示（不再硬打） |
+
+- 测试 **99 → 117 项全绿**（新增 `responses-sanitize` 组：字段透传/effort 映射/Chat 转 input/tool 拍平/tool 链转换/usage 归一）。
+- 踩坑留档：改这块时把 `let finalized/upstreamDone` 一并删了 → 运行时 `finalized is not defined`、流被掐断（curl `HTTP=000`）。**改代码块前后要核对该块的变量声明是否被连带删掉**。
+- `providers.json` 不含在仓库内（含明文 key，已 gitignore），`"api":"responses"` 需在本地配置里手动加，或在面板里补。
+
+## 2026-12-05
+
+### 429 停用改为全站统一（不再看 429 文案分类）
+> 背景：原逻辑只有「完全匹配不到任何限流关键词」的 429 才当额度类去停用。实际魔搭的 429 原文是 `too many requests` → 命中 `too many request` → 被判成速率类 → 只冷却、永不停用。用户要的是「限流停用对所有站生效」。
+
+- **统一规则**：连续 5 次 429 提醒 → 当天累计 2 次提醒 → 停用（`disabledBy:'quota'`）→ **当晚 0 点恢复**。所有站一视同仁，不再区分厂家。
+- **唯一豁免**：该站配了 `rps`/`rpm` 且当前正在 429 冷却中 → 这条 429 不计入提醒/停用计数（说明是自家节流刚生效，上游本就在配额内；否则配了节流的站反而更容易被误停）。
+- 429 文案分类（rps/rpm/其它）现在**只用于提示文案与冷却时长**，不影响是否停用。
+- `suspendProviderForQuota` 去掉多余的 `async`，签名改为 `(name, list?)`，可复用调用方已读到的 provider 列表。
+- 测试：更新 429 组用例（新增「配节流站不停用」「魔搭式 too many requests 同样停用」两组断言），**88 项全过**。
+
+### Provider 管理站点顺序可手动调整（拖拽 + ↑↓）
+- **列表按 `settings.priority` 展示**：原来表里始终按 `providers.json` 原始顺序排，调优先级只改数字列；现在**显示顺序 = 优先级顺序**，调什么看到的就是什么。
+- **拖拽排序**：每行行首新增抓手列 `⠿`，行可拖动；拖动时显示插入位横线，松手即落盘。
+- **↑↓ 按钮**：改为按当前显示位置移动一位（原来按下标算，遇到未入优先级的站会错位），移完整表落盘。
+- 统一走 `saveOrder()`：乐观更新本地缓存立即重绘，再异步 `PUT /admin/api/settings`；失败回滚。
+- 顺带修复：旧 ↑↓ 逻辑会把站重复追加进 `priority`（实测出现 amd-1/amd/书生/五美元 各两次）。
+- 前端「优先级」列与新增的「序」列都显示行内实际序号（原来未入优先级的站显示 `-`）。
+
 ## 2026-10-06
 
 ### 从回滚点摘回 7 项非粘性修复（commit af304fc，冒烟通过）

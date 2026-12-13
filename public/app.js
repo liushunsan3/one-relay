@@ -305,10 +305,17 @@ async function renderProviders() {
   }
 }
 // 纯渲染（零网络）：用缓存 providersCache/settingsCache/lastStatus 直接重绘，供乐观更新即时调用
+// 排列：按 settings.priority 顺序展示（未列入的按 providers.json 原顺序接在后面），
+// 这样手动调好的顺序既是显示顺序，也是固定优先级模式下的路由顺序。
+function orderedProviders(list, prio) {
+  const rank = (n) => { const i = prio.indexOf(n); return i < 0 ? 9999 : i; };
+  return [...list].sort((a, b) => rank(a.name) - rank(b.name));
+}
 function renderProvidersTable() {
-  const list = (providersCache && providersCache.list) || [];
+  const raw = (providersCache && providersCache.list) || [];
   const st = settingsCache || {};
   const prio = st.priority || [];
+  const list = orderedProviders(raw, prio);
   const status = lastStatus;
   const rows = list.map(p => {
     const enabled = p.enabled !== false;
@@ -333,7 +340,10 @@ function renderProvidersTable() {
     const scoreCell = (sc && typeof sc.score === 'number' && sc.score >= 0)
       ? `<span class="progress" title="${escapeHtml(sc.detail || '')}"><i class="${sc.score >= 70 ? 'p-hi' : sc.score >= 40 ? 'p-mid' : 'p-lo'}" style="--p:${Math.max(0, Math.min(100, sc.score))}%"></i></span> ${sc.score}`
       : enabled ? '计算中…' : '—';
-    return `<tr>
+    const pi2 = list.findIndex(x => x.name === p.name);
+    return `<tr draggable="true" data-row="${escapeHtml(p.name)}">
+      <td class="drag-col" title="拖动此行调整顺序"><span class="drag-handle">⠿</span></td>
+      <td>${pi2 + 1}</td>
       <td><b>${escapeHtml(p.name)}</b>${statusTag}</td>
       <td class="wrap mono">${escapeHtml(p.baseUrl)}${insecure}</td>
       <td>${p.models.length}</td>
@@ -341,10 +351,10 @@ function renderProvidersTable() {
       <td title="${sc ? escapeHtml(sc.detail || '') : ''}">${scoreCell}</td>
       <td><label class="chk"><input type="checkbox" data-toggle="${escapeHtml(p.name)}" ${enabled ? 'checked' : ''}></label></td>
       <td>${pc}</td>
-      <td>${pi >= 0 ? pi + 1 : '-'}</td>
+      <td>${pi2 + 1}</td>
       <td>
-        <button class="btn sm" data-up="${escapeHtml(p.name)}" title="优先级上移">↑</button>
-        <button class="btn sm" data-down="${escapeHtml(p.name)}" title="优先级下移">↓</button>
+        <button class="btn sm" data-up="${escapeHtml(p.name)}" title="上移一位">↑</button>
+        <button class="btn sm" data-down="${escapeHtml(p.name)}" title="下移一位">↓</button>
       </td>
       <td>
         <button class="btn sm" data-edit="${escapeHtml(p.name)}">编辑</button>
@@ -353,14 +363,22 @@ function renderProvidersTable() {
       </td>
     </tr>`;
   }).join('');
-  $('#providerTable').innerHTML = `<thead><tr><th>站点</th><th>地址</th><th>模型数</th><th>限速</th><th>评分</th><th>启用</th><th>探活</th><th>优先级</th><th>调整</th><th>操作</th></tr></thead><tbody>${rows}</tbody>`;
+  $('#providerTable').innerHTML = `<thead><tr><th title="拖动排序">↕</th><th>序</th><th>站点</th><th>地址</th><th>模型数</th><th>限速</th><th>评分</th><th>启用</th><th>探活</th><th>优先级</th><th>调整</th><th>操作</th></tr></thead><tbody>${rows}</tbody>`;
   const smartOn = st.smartRouting !== false;
   const sb = $('#smartRoutingBtn');
   sb.textContent = smartOn ? '⚡ 智能路由：开' : '⚡ 智能路由：关';
   sb.classList.toggle('primary', smartOn);
   $('#routingHint').textContent = smartOn
-    ? '智能路由开启：自动选评分最高的站（优先级仅作同分参考）'
-    : '固定优先级模式：越靠前越优先（点击 ↑↓ 调整）';
+    ? '智能路由开启：自动选评分最高的站（列表顺序仅作同分参考）'
+    : '固定优先级模式：越靠前越优先（拖动行或点 ↑↓ 调整）';
+}
+
+// 保存整张表的显示顺序 → settings.priority（乐观更新：先换序重绘，再异步落盘）
+function saveOrder(names) {
+  settingsCache = { ...settingsCache, priority: [...names] };
+  renderProvidersTable();
+  api('/admin/api/settings', { method: 'PUT', body: { priority: [...names] } })
+    .catch(err => { toast(err.message, 'err'); renderProviders(); });
 }
 
 $('#tab-providers').addEventListener('change', async (e) => {
@@ -377,6 +395,51 @@ $('#tab-providers').addEventListener('change', async (e) => {
   } catch (err) { toast(err.message, 'err'); }
 });
 
+/* ---- 拖拽排序（原生 HTML5 DnD；拖完即落盘 settings.priority） ---- */
+let dragRowName = null;
+$('#tab-providers').addEventListener('dragstart', (e) => {
+  const tr = e.target.closest('tr[data-row]');
+  if (!tr) return;
+  dragRowName = tr.dataset.row;
+  tr.classList.add('dragging');
+  try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', dragRowName); } catch (err) {}
+});
+$('#tab-providers').addEventListener('dragover', (e) => {
+  const tr = e.target.closest('tr[data-row]');
+  if (!tr || !dragRowName || tr.dataset.row === dragRowName) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  const rect = tr.getBoundingClientRect();
+  const after = e.clientY > rect.top + rect.height / 2;
+  tr.classList.toggle('drop-above', !after);
+  tr.classList.toggle('drop-below', after);
+});
+$('#tab-providers').addEventListener('dragleave', (e) => {
+  const tr = e.target.closest('tr[data-row]');
+  if (tr) tr.classList.remove('drop-above', 'drop-below');
+});
+$('#tab-providers').addEventListener('drop', (e) => {
+  e.preventDefault();
+  const tr = e.target.closest('tr[data-row]');
+  const dragName = dragRowName;
+  dragRowName = null;
+  document.querySelectorAll('#providerTable tr').forEach(x => x.classList.remove('dragging', 'drop-above', 'drop-below'));
+  if (!tr || !dragName || tr.dataset.row === dragName) return;
+  const names = orderedProviders(providersCache.list, settingsCache.priority || []).map(p => p.name);
+  const from = names.indexOf(dragName), to = names.indexOf(tr.dataset.row);
+  if (from < 0 || to < 0) return;
+  const rect = tr.getBoundingClientRect();
+  const after = e.clientY > rect.top + rect.height / 2;
+  names.splice(from, 1);
+  let ins = names.indexOf(tr.dataset.row) + (after ? 1 : 0);
+  names.splice(ins, 0, dragName);
+  saveOrder(names);
+});
+$('#tab-providers').addEventListener('dragend', () => {
+  dragRowName = null;
+  document.querySelectorAll('#providerTable tr').forEach(x => x.classList.remove('dragging', 'drop-above', 'drop-below'));
+});
+
 $('#tab-providers').addEventListener('click', async (e) => {
   const btn = e.target.closest('button');
   if (!btn) return;
@@ -385,17 +448,15 @@ $('#tab-providers').addEventListener('click', async (e) => {
 
   if (btn.dataset.edit) return openProviderModal(name);
   if (btn.dataset.up || btn.dataset.down) {
-    const prio = [...(settingsCache.priority || [])];
-    const i = prio.indexOf(name);
-    if (i < 0) { prio.push(name); }
-    const j = btn.dataset.up ? Math.max(0, i - 1) : Math.min(prio.length - 1, i + 1);
-    if (i >= 0) prio.splice(i, 1);
-    prio.splice(Math.max(0, j - (i < 0 ? 1 : 0)), 0, name);
-    // 乐观更新：本地立即换序重绘（零网络，点一下毫秒级反馈），后台异步提交
-    settingsCache = { ...settingsCache, priority: prio };
-    renderProvidersTable();
-    api('/admin/api/settings', { method: 'PUT', body: { priority: prio } })
-      .catch(err => { toast(err.message, 'err'); renderProviders(); });
+    // 按当前显示顺序移动一位（显示顺序 = priority 顺序），移完整表落盘
+    const names = orderedProviders(providersCache.list, settingsCache.priority || []).map(p => p.name);
+    const i = names.indexOf(name);
+    if (i < 0) return;
+    const j = btn.dataset.up ? i - 1 : i + 1;
+    if (j < 0 || j >= names.length) return;
+    names.splice(i, 1);
+    names.splice(j, 0, name);
+    saveOrder(names);
     return;
   }
   if (btn.dataset.test) {

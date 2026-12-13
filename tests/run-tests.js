@@ -149,6 +149,7 @@ runGroup('429-suspend', `
   function suspendProviderForQuota(n) { suspended.push(n); }
   function computeProviderScore() { }
   const provider429Cool = {};
+  const PROVIDERS = { Y: { rps: 4 }, X: {}, Z: {} };   // Y 配了节流，X/Z 没配
   ${extractFn(routerSrc, 'is429Cooling').replace(/Date\.now\(\)/g, '__now()')}
   ${extractFn(routerSrc, 'markProvider429').replace(/Date\.now\(\)/g, '__now()')}
   ${extractConsts(routerSrc, 'R429_')}
@@ -173,7 +174,7 @@ runGroup('429-suspend', `
   eq(suspended[0], 'X', '停用的站名正确');
   eq(provider429.X.notifyCount, 2, 'notifyCount 当天不清零');
 
-  // 关键回归：速率类（rps exhausted）即使累计到 2 次提醒也绝不停用
+  // 关键回归：装了 rps/rpm 的站（自家节流生效中）的 429 不计数，绝不停用
   const notified2 = [], suspended2 = [];
   sendNotify = (m) => notified2.push(m);
   suspendProviderForQuota = (n) => suspended2.push(n);
@@ -182,8 +183,19 @@ runGroup('429-suspend', `
   for (let i = 0; i < 5; i++) markProvider429('Y', '{"error":{"message":"rps exhausted"}}');
   __t.v += 11 * 60 * 1000;
   for (let i = 0; i < 5; i++) markProvider429('Y', '{"error":{"message":"rps exhausted"}}');
-  eq(notified2.length, 2, '速率类同样会提醒2次（告知用户）');
-  eq(suspended2.length, 0, '★速率类(rps)绝不停用——本次修复的核心');
+  eq(suspended2.length, 0, '★配了节流(rps/rpm)的站，429 不计入停用');
+
+  // 关键回归：没配节流的站，无论哪种 429 文案（含魔搭 "too many requests"）都统一计数并停用
+  const notified3 = [], suspended3 = [];
+  sendNotify = (m) => notified3.push(m);
+  suspendProviderForQuota = (n) => suspended3.push(n);
+  __t.v += 11 * 60 * 1000;
+  for (let i = 0; i < 5; i++) markProvider429('Z', '{"error":{"message":"too many requests"}}');
+  eq(notified3.length, 1, '速率类也会提醒');
+  __t.v += 11 * 60 * 1000;
+  for (let i = 0; i < 5; i++) markProvider429('Z', '{"error":{"message":"too many requests"}}');
+  eq(suspended3.length, 1, '★速率类 429 累计两次提醒同样停用（全站统一）');
+  eq(suspended3[0], 'Z', '停用的站名正确');
 
   // 秒级冷却会自然过期
   __t.v += 3000;
@@ -237,6 +249,73 @@ runGroup('sanitize', `
   // 非纯文本数组保留
   const kept = fixMessage({ role: 'user', content: [{ type: 'text', text: 'a' }, { type: 'image_url', image_url: {} }] });
   ok(Array.isArray(kept.content), '含多模态块保留数组结构');
+`);
+
+// ================================================================
+// 组5b：Responses 协议站请求体 sanitizeResponsesBody / parseResponsesUsageFromTail
+// ================================================================
+runGroup('responses-sanitize', `
+  const RESPONSES_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+  ${extractFn(routerSrc, 'sanitizeResponsesBody')}
+  ${extractFn(routerSrc, 'chatMessagesToResponsesInput')}
+  ${extractFn(routerSrc, 'fixMessage')}
+  ${extractFn(routerSrc, 'fixTool')}
+
+  // 核心回归：Responses 原字段必须原样透传（此前按 Chat 白名单被丢光，上游 400）
+  const orig = {
+    model: 'gpt-6.3-astra',
+    input: [{ role: 'system', content: 'You are ZCode connectivity probe.' }, { role: 'user', content: 'hi' }],
+    store: false, include: ['reasoning.encrypted_content'],
+    reasoning: { effort: 'low' }, max_output_tokens: 512, stream: true,
+  };
+  const r = sanitizeResponsesBody(orig, 'real-model');
+  eq(Array.isArray(r.input), true, 'input 原样保留');
+  eq(r.input.length, 2, 'input 条数不变');
+  eq(r.store, false, 'store 透传');
+  eq(JSON.stringify(r.include), '["reasoning.encrypted_content"]', 'include 透传');
+  eq(r.max_output_tokens, 512, 'max_output_tokens 透传');
+  eq(r.stream, true, '强制 stream');
+  eq(r.messages, undefined, '不残留 messages 字段');
+  eq(r.model, 'real-model', '模型名用站配置的原始名');
+  // 客户端明确要非流式也要强制流式（该协议站非流式直接 400 stream_required）
+  eq(sanitizeResponsesBody({ input: [], stream: false }, 'm').stream, true, '非流式也强转流式');
+  // reasoning.effort "none" 不被该模型支持 → 映射 low
+  eq(sanitizeResponsesBody({ input: [], reasoning: { effort: 'none' } }, 'm').reasoning.effort, 'low', 'effort=none 映射 low');
+  eq(sanitizeResponsesBody({ input: [], reasoning: { effort: 'high' } }, 'm').reasoning.effort, 'high', '合法 effort 保留');
+  eq(sanitizeResponsesBody({ input: [], reasoning_effort: 'minimal' }, 'm').reasoning.effort, 'low', '顶层 reasoning_effort 也映射');
+  // Chat 客户端（只有 messages）→ 转成 input，system 提到首条
+  const rc = sanitizeResponsesBody({ system: 'sys', messages: [{ role: 'user', content: 'hi' }], max_tokens: 256 }, 'm');
+  eq(rc.input[0].role, 'system', 'Chat messages 转 input 且 system 前置');
+  eq(rc.input.length, 2, 'system+user 两条');
+  eq(rc.max_output_tokens, 256, 'Chat max_tokens 转 max_output_tokens');
+  // OpenAI Chat 的 function 包裹工具拍平成 Responses 扁平格式
+  const rt = sanitizeResponsesBody({ input: [], tools: [{ type: 'function', function: { name: 'f', description: 'd', parameters: { type: 'object' } } }] }, 'm');
+  eq(rt.tools[0].name, 'f', '工具拍平后保留 name');
+  eq(rt.tools[0].function, undefined, '工具不再保留 function 包裹');
+
+  ${extractFn(routerSrc, 'parseResponsesUsageFromTail')}
+  const u = parseResponsesUsageFromTail('{"response":{"usage":{"input_tokens":47,"output_tokens":5}}}');
+  eq(u.prompt_tokens, 47, 'input_tokens → prompt_tokens');
+  eq(u.completion_tokens, 5, 'output_tokens → completion_tokens');
+  eq(parseResponsesUsageFromTail('{"type":"response.created"}'), null, '无 usage 返回 null');
+  eq(parseResponsesUsageFromTail('{"usage":{"input_tokens":3463,"cached_tokens":3328,"output_tokens":14}}').prompt_tokens_details.cached_tokens, 3328, 'cached_tokens 提取');
+
+  // Chat 工具链 → Responses input items（不转换的话第二轮工具调用会被当普通文字）
+  const conv = chatMessagesToResponsesInput([
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'weather?' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Beijing"}' } }] },
+    { role: 'tool', tool_call_id: 'call_1', content: '22C sunny' },
+  ]);
+  eq(conv.length, 4, 'system/user/function_call/function_call_output 共4项');
+  eq(conv[2].type, 'function_call', 'assistant.tool_calls → function_call');
+  eq(conv[2].call_id, 'call_1', 'call_id 保留');
+  eq(conv[2].name, 'get_weather', '工具名保留');
+  eq(conv[2].arguments, '{"city":"Beijing"}', '参数原样保留');
+  eq(conv[3].type, 'function_call_output', 'role:tool → function_call_output');
+  eq(conv[3].output, '22C sunny', '工具输出保留');
+  // 空 assistant（无 tool_calls、content 为 null）不产生多余项
+  eq(chatMessagesToResponsesInput([{ role: 'assistant', content: null }]).length, 0, '空 assistant 被跳过');
 `);
 
 // ================================================================

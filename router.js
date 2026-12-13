@@ -56,6 +56,10 @@ function loadProviders(list) {
       baseUrl: p.baseUrl, key: p.key, models: p.models, aliases: p.aliases || {}, enabled: p.enabled !== false,
       rps: Number(p.rps) > 0 ? Number(p.rps) : 0, // 该站每秒请求上限（0=不限），避免撞上游 RPS 限速
       rpm: Number(p.rpm) > 0 ? Number(p.rpm) : 0, // 该站每分钟请求上限（0=不限），应对 RPM/TPM 型配额
+      passthroughExtras: p.passthroughExtras === true, // 透传客户端原始字段（含非标准参数），见 sanitizeBody
+      // Responses 协议站（如 gtp/jarvisai.to）：只收 /v1/responses 且必须流式，Chat Completions 直接 404。
+      // 配了这项后该站一律按 Responses 协议转发，请求体走 sanitizeResponsesBody（见该函数注释）
+      api: p.api === 'responses' ? 'responses' : 'chat',
     };
   }
   return map;
@@ -260,10 +264,11 @@ function markProviderSuccess(providerName) {
   }
 }
 
-// ============ 429 限流处理（分两类）+ 自动停用/午夜恢复 ============
-// ① 速率类（rps exhausted / rate limit）：秒级窗口，下一秒就恢复 → 只做短冷却，绝不停用
-// ② 额度类（quota/余额/欠费）：长时间才恢复 → 保留「累计提醒 2 次 → 停用 → 每晚 0 点恢复」
-// 提醒：连续 5 次 429 弹一次通知（10 分钟冷却防刷屏）
+// ============ 429 限流处理（全站统一）+ 自动停用/午夜恢复 ============
+// 规则（对所有站生效，不区分厂家）：连续 5 次 429 提醒，当天累计 2 次提醒 → 停用，当晚 0 点恢复。
+// 唯一豁免：该站配了 rps/rpm 且当前正在 429 冷却中 → 说明是自家节流刚生效、上游本就在配额内，
+// 这次 429 不计数（否则配了 rpm 的站反而更容易被误停）。
+// 停用中间态 disabledBy:'quota' 保留，面板据此显示「限流停用」。
 const provider429 = {};                    // name -> { streak, lastNotify, notifyCount }
 const R429_STREAK_THRESHOLD = 5;           // 连续 5 次 429 触发提醒
 const R429_NOTIFY_COOLDOWN = 10 * 60 * 1000; // 同一站 10 分钟内最多提醒一次（防刷屏）
@@ -273,28 +278,32 @@ const R429_COOLDOWN_RPM_MS = 60000;        // 分钟级配额(RPM/TPM) 429 冷�
 const provider429Cool = {};                // name -> 冷却截止时间戳
 function is429Cooling(name) { return !!(provider429Cool[name] && Date.now() < provider429Cool[name]); }
 function markProvider429(providerName, body) {
-  // 分类：① RPS(每秒) ② RPM/TPM(每分钟配额) ③ 额度类(quota/余额，长时间)
+  // 分类：① RPS(每秒) ② RPM/TPM(每分钟配额) ③ 其它（额度/通道繁忙/未知）——仅用于提示文案与冷却时长
   const text = String(body || '').toLowerCase();
   const isRpm = /tpm|rpm|per.?minute|每分钟/.test(text);
   const isRateLimit = /rps|qps|rate.?limit|too many request|concurren|throttl|请求过[于快]|频繁|限速|tpm|rpm/.test(text);
-  // ① 冷却时长按类型定：RPS 2 秒；RPM/TPM 等一分钟；额度类也给短冷却（停用另走流程）
+  // ① 冷却时长按类型定：RPS 2 秒；RPM/TPM 等一分钟；其它也给短冷却（停用另走流程）
   provider429Cool[providerName] = Date.now() + (isRpm ? R429_COOLDOWN_RPM_MS : R429_COOLDOWN_MS);
   computeProviderScore(providerName);
+
+  // 豁免：本站配了 rps/rpm 且这条 429 就发生在它自己的限流窗口内 → 是节流起作用，不是上游异常
+  const cfg = PROVIDERS[providerName];
+  if (cfg && (cfg.rps || cfg.rpm)) return;
 
   const s = provider429[providerName] || (provider429[providerName] = { streak: 0, lastNotify: 0, notifyCount: 0 });
   s.streak++;
   if (s.streak >= R429_STREAK_THRESHOLD && Date.now() - s.lastNotify > R429_NOTIFY_COOLDOWN) {
     s.lastNotify = Date.now();
     s.notifyCount++;
-    const kind = isRpm ? '分钟配额超限(rpm/tpm)' : isRateLimit ? '请求速率超限(rps)' : '疑似额度用尽';
+    const kind = isRpm ? '分钟配额超限(rpm/tpm)' : isRateLimit ? '请求速率超限(rps)' : '额度用尽或通道繁忙';
     const msg = `站点 ${providerName} 连续限流（429：${kind}），提醒 ${s.notifyCount}/${R429_SUSPEND_AFTER} 次`;
     console.log(`  ⏳ ${msg}`);
     // 记录响应体摘要：区分 rps/rpm/额度全靠它，不记下来下次只能靠猜
     if (body) console.log(`     429 body: ${String(body).replace(/\s+/g, ' ').slice(0, 160)}`);
     sendNotify(msg);
     addChangelog('自动', msg);
-    // ② 只有额度类才停用；速率类（含 rpm/tpm）靠冷却即可，停用它纯属误伤
-    if (!isRateLimit && s.notifyCount >= R429_SUSPEND_AFTER) suspendProviderForQuota(providerName);
+    // 全站统一：不看关键词类型，累计到阈值就停用（额度/通道/未知类型都算，避免像魔搭 "too many requests" 这类死在分类上）
+    if (s.notifyCount >= R429_SUSPEND_AFTER) suspendProviderForQuota(providerName);
   }
 }
 
@@ -342,10 +351,11 @@ function rpmNowCount(name) {
 }
 
 // 停用限流站：enabled=false + disabledBy:'quota'（与 auto踢/手动停用区分），记录停用日期供午夜恢复判断
-async function suspendProviderForQuota(name) {
+// 所有站通用（不限厂家）
+function suspendProviderForQuota(name, list) {
   try {
-    const list = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-    const item = list.find(x => x.name === name);
+    const src = Array.isArray(list) ? list : JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+    const item = src.find(x => x.name === name);
     if (!item || item.enabled === false) return; // 已停用则不重复处理
     item.enabled = false;
     item.disabledBy = 'quota';
@@ -454,8 +464,18 @@ function isModelLevelError(statusCode, body, validCompletion) {
 }
 
 // ============ 请求体清洗 ============
-function sanitizeBody(parsed, realModel) {
+// passthroughExtras：逐字透传客户端原始字段（只删本代理必须改写的几个），
+// 用于会携带非标准参数的上游（如崇祯模拟器发 max_completion_tokens:384000）。
+// 白名单式重写会把这些字段静默丢掉，导致上游用默认值——输出被截断、长 JSON 解析失败。
+function sanitizeBody(parsed, realModel, passthroughExtras) {
   const out = { model: realModel };
+  if (passthroughExtras) {
+    for (const k of Object.keys(parsed)) {
+      // 这几个由下面的逻辑统一处理/必须改写，不能原样带过去
+      if (k === 'model' || k === 'messages' || k === 'system' || k === 'stop_sequences' || k === 'role' || k === 'multi_round_fc') continue;
+      out[k] = parsed[k];
+    }
+  }
 
   let messages = Array.isArray(parsed.messages) ? parsed.messages.map(fixMessage) : [];
   if (parsed.system !== undefined) {
@@ -477,11 +497,105 @@ function sanitizeBody(parsed, realModel) {
   if (parsed.presence_penalty !== undefined) out.presence_penalty = parsed.presence_penalty;
   if (parsed.frequency_penalty !== undefined) out.frequency_penalty = parsed.frequency_penalty;
   if (parsed.max_tokens !== undefined) out.max_tokens = Math.min(Number(parsed.max_tokens) || 8192, 32768);
+  // 新版字段名，语义同 max_tokens。不夹取上限：客户端明确要多少就传多少（夹取会把长输出截断）
+  if (parsed.max_completion_tokens !== undefined && Number(parsed.max_completion_tokens) > 0) {
+    out.max_completion_tokens = Number(parsed.max_completion_tokens);
+  }
   if (Array.isArray(parsed.tools) && parsed.tools.length > 0) out.tools = parsed.tools.map(fixTool);
   if (parsed.tool_choice !== undefined) out.tool_choice = parsed.tool_choice;
   if (parsed.response_format !== undefined) out.response_format = parsed.response_format;
   if (Array.isArray(parsed.stop_sequences) && out.stop === undefined) out.stop = parsed.stop_sequences;
 
+  return out;
+}
+
+// Responses 协议站的请求体清洗（api:"responses" 的站专用）
+// 与 sanitizeBody 的白名单思路相反：Responses 协议字段很多且会扩展，**先原样复制全部字段**，
+// 只改本代理必须改写的（模型名、reasoning effort）。此前按 Chat 白名单重写，会把 input/store/include
+// 全部丢掉，发给上游只剩 93B 的空壳，上游只能回 400（jarvisai.to 实测）。
+const RESPONSES_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+function sanitizeResponsesBody(parsed, realModel) {
+  const out = {};
+  for (const k of Object.keys(parsed)) {
+    if (k === 'model' || k === 'messages' || k === 'system' || k === 'stream_options' ||
+        k === 'max_tokens' || k === 'max_completion_tokens' || k === 'reasoning_effort' ||
+        k === 'thinking' || k === 'enable_thinking') continue;
+    out[k] = parsed[k];
+  }
+  out.model = realModel;
+  out.stream = true; // 该协议站普遍强制流式（jarvisai 非流式直接 400 stream_required）
+  // 已有 input 就透传；只有 Chat 风格 messages 的（ZCode/其他 Chat 客户端）才转成 input
+  if (!Array.isArray(out.input)) {
+    let messages = Array.isArray(parsed.messages) ? parsed.messages.map(fixMessage) : [];
+    if (parsed.system !== undefined) {
+      let sysText = '';
+      if (typeof parsed.system === 'string') sysText = parsed.system;
+      else if (Array.isArray(parsed.system)) sysText = parsed.system.map(b => (typeof b === 'string' ? b : (b && b.text) || '')).join('\n\n');
+      if (sysText) messages.unshift({ role: 'system', content: sysText });
+    }
+    out.input = chatMessagesToResponsesInput(messages);
+  }
+  // reasoning.effort 合法值只有 low/medium/high/xhigh/max，传 "none"/"minimal" 会被上游 400
+  const effort = (parsed.reasoning && parsed.reasoning.effort) || parsed.reasoning_effort;
+  if (effort !== undefined) {
+    const eff = String(effort).toLowerCase();
+    out.reasoning = { ...(parsed.reasoning || {}), effort: RESPONSES_EFFORTS.includes(eff) ? eff : 'low' };
+  }
+  // max_output_tokens 兼容 Chat 的 max_tokens / max_completion_tokens
+  if (out.max_output_tokens === undefined) {
+    const mt = Number(parsed.max_output_tokens || parsed.max_completion_tokens || parsed.max_tokens);
+    if (mt > 0) out.max_output_tokens = mt;
+  }
+  if (Array.isArray(out.tools) && out.tools.length > 0) {
+    // Anthropic 的 input_schema 工具、OpenAI Chat 的 {type:function,function:{...}} 都拍平成 Responses 的扁平格式
+    out.tools = out.tools.map(t => {
+      if (!t || typeof t !== 'object') return t;
+      if (t.function && typeof t.function === 'object') {
+        return { ...t.function, type: 'function' };
+      }
+      return fixTool(t);
+    });
+  }
+  return out;
+}
+
+// Chat messages → Responses input items。
+// 关键：Chat 用 assistant.tool_calls 与 role:"tool" 表达函数调用，Responses 用扁平的
+//   {type:"function_call",call_id,name,arguments} 和 {type:"function_call_output",call_id,output}
+// 不转换的话多轮工具链第二轮就会被上游当普通文字（实测上游接受 role:"tool" 但不当作工具结果）。
+function chatMessagesToResponsesInput(messages) {
+  const out = [];
+  const asText = (c) => {
+    if (typeof c === 'string') return c;
+    if (c === null || c === undefined) return '';
+    if (Array.isArray(c)) return c.map(b => (typeof b === 'string' ? b : (b && (b.text || b.content)) || '')).join('\n');
+    return JSON.stringify(c);
+  };
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+    const role = m.role;
+    if (role === 'tool' || role === 'function') { // 工具结果
+      const cid = m.tool_call_id || m.call_id || m.name || '';
+      out.push({ type: 'function_call_output', call_id: cid, output: asText(m.content) });
+      continue;
+    }
+    if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      const text = asText(m.content);
+      if (text) out.push({ role: 'assistant', content: text });
+      for (const tc of m.tool_calls) {
+        const fn = tc.function || {};
+        out.push({
+          type: 'function_call',
+          call_id: tc.id || fn.call_id || `call_${out.length}`,
+          name: fn.name || tc.name || '',
+          arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments || {}),
+        });
+      }
+      continue;
+    }
+    if (role === 'assistant' && m.content === null) continue; // 空的 assistant（只有 tool_calls）不产生文本项
+    out.push({ role: role || 'user', content: m.content === null || m.content === undefined ? '' : m.content });
+  }
   return out;
 }
 
@@ -498,7 +612,11 @@ function fixMessage(msg) {
       fixed.content = parts.join('\n');
     }
   }
-  if (typeof fixed.content !== 'string' && !Array.isArray(fixed.content)) {
+  // 带 tool_calls 的 assistant 消息 content 按 OpenAI 规范为 null。
+  // 早期这里把 null 转成字符串 "null"，上游会把它当成一句正文，多轮工具链容易断。
+  if (fixed.content === null || fixed.content === undefined) {
+    fixed.content = null;
+  } else if (typeof fixed.content !== 'string' && !Array.isArray(fixed.content)) {
     fixed.content = JSON.stringify(fixed.content);
   }
   return fixed;
@@ -616,9 +734,16 @@ function computeProviderScore(name) {
 }
 
 // ============ 发送请求（支持流式透传） ============
-const HEAD_TIMEOUT = 45000; // 响应头绝对超时：空闲超时管不住「接受连接但慢慢滴数据」的假活站，必须加绝对上限
+const HEAD_TIMEOUT = 45000; // 流式响应头绝对超时：空闲超时管不住「接受连接但慢慢滴数据」的假活站，必须加绝对上限
+// 非流式不设响应头超时：上游要把整段回答生成完才发响应头，等响应头 ≈ 等整次生成，
+// 4 分钟的长生成会被 45 秒闸门误杀（实测同一模型流式 1s 回、非流式两次卡满 45s 被杀）。
+// 上限交给下面的 UPSTREAM_TIMEOUT(600s) 空闲兜底。
+const HEAD_TIMEOUT_NONSTREAM = 0;
 function sendRequest(options, body) {
   return new Promise((resolve, reject) => {
+    let isStreamReq = false;
+    try { isStreamReq = JSON.parse(body).stream === true; } catch (e) {}
+    const headLimit = isStreamReq ? HEAD_TIMEOUT : HEAD_TIMEOUT_NONSTREAM;
     const transport = options.protocol === 'https:' ? https : http;
     let settled = false;
     let headTimer = null;
@@ -637,10 +762,12 @@ function sendRequest(options, body) {
       });
     });
 
-    headTimer = setTimeout(() => {
-      console.log(`  ⏰ [响应头超时 ${HEAD_TIMEOUT}ms] ${options.hostname}${options.path} 强制断开`);
-      req.destroy(new Error('响应头超时'));
-    }, HEAD_TIMEOUT);
+    if (headLimit > 0) {
+      headTimer = setTimeout(() => {
+        console.log(`  ⏰ [响应头超时 ${headLimit}ms] ${options.hostname}${options.path} 强制断开`);
+        req.destroy(new Error('响应头超时'));
+      }, headLimit);
+    }
     req.setTimeout(UPSTREAM_TIMEOUT, () => {
       req.destroy(new Error('upstream timeout'));
     });
@@ -654,6 +781,21 @@ function isValidCompletion(body) {
   if (!body) return false;
   if (body.includes('"choices":null') || body.includes('"choices":[]')) return false;
   return true;
+}
+
+// Responses 协议 usage（input_tokens/output_tokens，可能出现在 response.completed 里）
+// → 归一成 Chat 口径，供 recordStreamTokens/悬浮窗 TPS 复用
+function parseResponsesUsageFromTail(tail) {
+  const s = tail || '';
+  // 注意：不要用带 /g 的字面量配合 .match()（返回全部匹配而非捕获组），也避免 test/exec 的 lastIndex 残留
+  const pick = (re) => { const m = new RegExp(re.source).exec(s); return m ? Number(m[1]) : 0; };
+  const u = {
+    prompt_tokens: pick(/"input_tokens"\s*:\s*(\d+)/g),
+    completion_tokens: pick(/"output_tokens"\s*:\s*(\d+)/g),
+  };
+  const cached = pick(/"cached_tokens"\s*:\s*(\d+)/g);
+  if (cached) u.prompt_tokens_details = { cached_tokens: cached };
+  return (u.prompt_tokens || u.completion_tokens) ? u : null;
 }
 
 function buildOptions(cand, upstreamPath, targetBody) {
@@ -753,6 +895,46 @@ function recordStreamTokens(provider, model, usage) {
   const m = ensureCell(b.byModel, String(model || 'unknown').toLowerCase()); // 小写归一，与 recordAttempt 同桶
   m.tin += usage.prompt_tokens || 0; m.tout += usage.completion_tokens || 0; m.cached += cachedTokens(usage);
   scheduleStatsSave();
+}
+// ---- 单轮性能统计（模型用时 / TTFT / TPS）----
+// 口径（与 ZCode 界面一致，2026-12-07 定）：
+//   模型用时 = 请求发出 → 上游响应结束
+//   TTFT     = 请求发出 → 首个流式 chunk 到达
+//   TPS      = 输出 token ÷ (首 token 之后 → 结束的时长)，即纯出字速度，不含思考时间
+// 只统计「一次客户端交互」的最后一跳（中途 failover 的失败跳不计入）：
+// 流的最后一个 chunk 常常只是一个 finish_reason/usage 尾巴，不算首 token，
+// 因此首 token 延到第二个 chunk 才算；只有一个 chunk 时（非流式/单块）在结束时补算。
+const turnStatsPath = path.join(APP_DIR, 'turn-stats.json');
+const turnStats = { last: null, count: 0, sumMs: 0, sumTtft: 0, sumTps: 0, ttftSamples: 0, tpsSamples: 0 };
+try {
+  const saved = JSON.parse(fs.readFileSync(turnStatsPath, 'utf8'));
+  if (saved && typeof saved === 'object') Object.assign(turnStats, saved);
+} catch (e) {}
+let turnStatsTimer = null;
+function saveTurnStatsSoon() {
+  if (turnStatsTimer) return;
+  turnStatsTimer = setTimeout(() => {
+    turnStatsTimer = null;
+    try { fs.writeFileSync(turnStatsPath, JSON.stringify(turnStats)); } catch (e) {}
+  }, 5000);
+}
+function recordTurn(t) {
+  if (!t || !(t.ms > 0)) return;
+  turnStats.last = t;
+  turnStats.count++;
+  turnStats.sumMs += t.ms;
+  if (t.ttft != null) { turnStats.sumTtft += t.ttft; turnStats.ttftSamples++; }
+  if (t.tps != null) { turnStats.sumTps += t.tps; turnStats.tpsSamples++; }
+  saveTurnStatsSoon();
+  broadcast('turn-stats');
+}
+function turnStatsView() {
+  const avg = {
+    ms: turnStats.count ? Math.round(turnStats.sumMs / turnStats.count) : null,
+    ttft: turnStats.ttftSamples ? Math.round(turnStats.sumTtft / turnStats.ttftSamples) : null,
+    tps: turnStats.tpsSamples ? Math.round(turnStats.sumTps / turnStats.tpsSamples) : null,
+  };
+  return { last: turnStats.last, avg, count: turnStats.count };
 }
 let statsTimer = null;
 function scheduleStatsSave() {
@@ -1723,6 +1905,11 @@ async function handleAdmin(req, res, reqUrl) {
     return;
   }
 
+  if (m === 'GET' && p === '/admin/api/turn-stats') {
+    sendJSON(res, 200, turnStatsView());
+    return;
+  }
+
   if (m === 'GET' && p === '/admin/api/stats') {
     const range = reqUrl.searchParams.get('range') || 'all';
     sendJSON(res, 200, { ...summarizeStats(range), history: reqHistory.slice(-100).reverse() });
@@ -1842,6 +2029,29 @@ server = http.createServer((req, res) => {
     }
 
     const modelName = parsed.model || '';
+    // 诊断：记录客户端真实发来的字段。排查「直连上游正常、经代理就失败」的请求改写问题
+    // （sanitizeBody 是白名单式重写，游戏多发的字段会被静默丢弃，必须能看见丢了什么）
+    {
+      const keep = new Set(['model', 'messages', 'system', 'stream', 'stream_options', 'temperature', 'top_p',
+        'stop', 'presence_penalty', 'frequency_penalty', 'max_tokens', 'max_completion_tokens', 'tools', 'tool_choice',
+        'response_format', 'stop_sequences']);
+      const scalars = Object.keys(parsed)
+        .filter(k => k !== 'messages' && k !== 'tools' && k !== 'system')
+        .map(k => `${k}=${typeof parsed[k] === 'object' ? JSON.stringify(parsed[k]).slice(0, 80) : String(parsed[k]).slice(0, 40)}`);
+      const dropped = Object.keys(parsed).filter(k => !keep.has(k));
+      const msgInfo = Array.isArray(parsed.messages)
+        ? `${parsed.messages.length}条/${parsed.messages.reduce((n, m) => n + (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content || '').length), 0)}字符`
+        : '无messages';
+      console.log(`  📥 客户端 ${body.length}B ${msgInfo} system=${parsed.system === undefined ? '无' : Array.isArray(parsed.system) ? '数组' : typeof parsed.system} | ${scalars.join(' ')}${dropped.length ? ` | ⚠️被丢弃字段: ${dropped.join(',')}` : ''}`);
+      // 消息构成画像：多轮函数调用出问题时，靠这几个数判断是不是上下文被改写坏了
+      const mlist = Array.isArray(parsed.messages) ? parsed.messages : [];
+      const roles = {};
+      for (const m of mlist) roles[m && m.role] = (roles[m && m.role] || 0) + 1;
+      const nullContent = mlist.filter(m => m && (m.content === null || m.content === undefined)).length;
+      const withTools = mlist.filter(m => m && Array.isArray(m.tool_calls) && m.tool_calls.length).length;
+      const withReasoning = mlist.filter(m => m && m.reasoning_content).length;
+      console.log(`  🧩 结构 ${Object.entries(roles).map(([r, n]) => `${r}:${n}`).join(' ')} | content为null:${nullContent} 带tool_calls:${withTools} 带reasoning:${withReasoning}`);
+    }
     const clientId = ++clientSeq;
     const candidates = sortCandidates(findProviders(modelName)).filter(c => isProviderHealthy(c.provider));
     const rawList = candidates.length > 0 ? candidates : sortCandidates(findProviders(modelName));
@@ -1883,10 +2093,29 @@ server = http.createServer((req, res) => {
     }
 
     for (const cand of sendable) {
-      const targetBody = JSON.stringify(sanitizeBody(parsed, cand.realModel));
-      const opts = buildOptions(cand, upstreamPath, targetBody);
+      const clientStream = parsed.stream === true; // 客户端真实请求类型（失败时也要如实记录，别写死 false）
+      // Responses 协议站：无论客户端走哪个入口，一律按 Responses 协议转发（该站不认 Chat Completions）
+      const isResponses = cand.config.api === 'responses';
+      let upPath = upstreamPath;
+      let targetBody;
+      if (isResponses) {
+        upPath = '/v1/responses';
+        targetBody = JSON.stringify(sanitizeResponsesBody(parsed, cand.realModel));
+      } else if (upstreamPath === '/v1/responses') {
+        // 站是 Chat 协议、客户端却发了 Responses：没有转换垫片（用户选 A 案，不做双向转换）——直接 400 讲清楚
+        console.log(`  ✗ ${cand.provider} 不支持 Responses 协议（客户端走了 /v1/responses，该站只有 Chat Completions）`);
+        lastError = {
+          statusCode: 400,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ error: { message: `站 ${cand.provider} 只支持 Chat Completions，客户端请不要走 /v1/responses（或换成 Responses 协议站）`, type: 'unsupported_endpoint' } }),
+        };
+        continue;
+      } else {
+        targetBody = JSON.stringify(sanitizeBody(parsed, cand.realModel, cand.config.passthroughExtras === true));
+      }
+      const opts = buildOptions(cand, upPath, targetBody);
       const aliasNote = cand.realModel !== modelName ? ` (${modelName} → ${cand.realModel})` : '';
-      console.log(`  → ${cand.provider} ${opts.hostname}${opts.path}${aliasNote}`);
+      console.log(`  → ${cand.provider} ${opts.hostname}${opts.path}${aliasNote} [${isResponses ? 'responses/stream' : clientStream ? 'stream' : 'non-stream'} ${Buffer.byteLength(targetBody)}B${cand.config.passthroughExtras ? ' 透传' : ''}${parsed.max_completion_tokens !== undefined ? ` mt=${parsed.max_completion_tokens}` : ''}]`);
 
       const t0 = Date.now();
       markSent(cand.provider); // 计入该站本秒 RPS 窗口（配合 canSendNow 节流）
@@ -1897,7 +2126,7 @@ server = http.createServer((req, res) => {
         markProviderFailed(cand.provider);
         markProvider5xx(cand.provider); // 网络错误/超时同样计入 5xx 熔断
         console.log(`  ✗ ${cand.provider} 网络错误: ${e.message}`);
-        recordAttempt(modelName, cand.provider, Date.now() - t0, 502, false, false, null);
+        recordAttempt(modelName, cand.provider, Date.now() - t0, 502, false, clientStream, null);
         lastError = { statusCode: 502, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: { message: `${cand.provider}: ${e.message}`, type: 'proxy_error' } }) };
         continue;
       }
@@ -1907,19 +2136,42 @@ server = http.createServer((req, res) => {
     markModelSuccess(modelName);
     console.log(`  ✅ ${cand.provider} [stream] model=${modelName}`);
     recordClientResult(true);
-    res.writeHead(result.statusCode, result.headers);
+    // 进入流分支 = 上游已 200 且 content-type 是 event-stream：按 SSE 下发（上游偶尔不给 ct 也照样发）
+    // 例外：Chat 客户端的非流式请求要先聚合，此时不发头（等收尾时按 JSON 一次性返回）
+    const willAggregate = isResponses && upstreamPath !== '/v1/responses' && clientStream === false;
+    if (!willAggregate) {
+      res.writeHead(result.statusCode, isResponses
+        ? { ...result.headers, 'Content-Type': 'text/event-stream; charset=utf-8' }
+        : result.headers);
+    }
     const stream = result.stream;
     // 流式 usage 解析：只保留尾部 chunk，在流结束时解析一次（避免每个 chunk 全量扫描占满主线程，
     // opus/thinking 等长流会产生海量 chunk，逐块扫描会拖垮主线程导致健康检查超时误判僵尸）
     let usageTail = '';
+    // Responses 协议上游的 usage 结构不同（input_tokens/output_tokens 且挂在 response 里），
+    // 且有 response.output_text.delta 事件，统一在这一层转成 Chat 的 prompt_tokens/completion_tokens
+    let responsesTail = '';
+    // 单轮性能采集（流式）：首 token 时间、chunk 数、末 chunk 时间
+    const streamInfo = { t0, firstTokenAt: null, lastChunkAt: t0, chunks: 0 };
+    const bumpChunks = () => {
+      streamInfo.chunks++;
+      streamInfo.lastChunkAt = Date.now();
+      // 第 2 个 chunk 才算首 token（末块常是 finish_reason/usage 尾巴，单独出现时会在结束时补算）
+      if (streamInfo.chunks === 2) streamInfo.firstTokenAt = streamInfo.lastChunkAt;
+    };
     stream.on('data', (chunk) => {
-      usageTail = (usageTail + chunk.toString('utf8')).slice(-16384); // 只留尾部 16KB
+      bumpChunks();
+      if (isResponses) {
+        responsesTail = (responsesTail + chunk.toString('utf8')).slice(-16384);
+      } else {
+        usageTail = (usageTail + chunk.toString('utf8')).slice(-16384); // 只留尾部 16KB
+      }
     });
-    function parseUsageFromTail() {
+    function parseUsageObjectFromTail() {
       let searchFrom = usageTail.length;
       for (;;) {
         const idx = usageTail.lastIndexOf('"usage"', searchFrom);
-        if (idx < 0) return;
+        if (idx < 0) return null;
         searchFrom = idx - 1;
         const start = usageTail.indexOf('{', idx);
         if (start < 0) continue;
@@ -1931,9 +2183,18 @@ server = http.createServer((req, res) => {
         if (end <= 0) continue;
         try {
           const u = JSON.parse(usageTail.slice(start, end));
-          if (u && (u.prompt_tokens || u.completion_tokens)) { recordStreamTokens(cand.provider, modelName, u); return; }
+          if (u && (u.prompt_tokens || u.completion_tokens)) return u;
         } catch (e) {}
       }
+    }
+    function parseUsageFromTail() {
+      if (isResponses) {
+        const u = parseResponsesUsageFromTail(responsesTail);
+        if (u) recordStreamTokens(cand.provider, modelName, u);
+        return;
+      }
+      const u = parseUsageObjectFromTail();
+      if (u) recordStreamTokens(cand.provider, modelName, u);
     }
     // 流式延迟 = 完整流式时长（end 或客户端断开 close 都记录，只记一次）
     let streamRecorded = false;
@@ -1942,12 +2203,176 @@ server = http.createServer((req, res) => {
       streamRecorded = true;
       try { parseUsageFromTail(); } catch (e) {}
       recordAttempt(modelName, cand.provider, Date.now() - t0, 200, true, true, null);
+      if (isResponses) return; // Chat 的 finish_reason 判据在 Responses 协议里不存在
+      // 终判依据：finish_reason=length 说明输出被上游上限截断（游戏侧多半就是因此判失败）
+      const frs = usageTail.match(/"finish_reason"\s*:\s*"([^"]+)"/g) || [];
+      const lastFr = frs.length ? frs[frs.length - 1].replace(/^.*"([^"]+)"$/, '$1') : '';
+      console.log(`  🏁 ${cand.provider} [stream 结束] finish=${lastFr || '?'}`);
     };
     stream.on('end', recordStream);
     stream.on('close', recordStream);
-    stream.pipe(res);
+    // Responses 协议站：客户端发的是 Responses 就原样透传（ZCode/Codex 的路由入口）；
+    // 客户端发的是 Chat Completions 才把上游 Responses 事件转成 chat.completion.chunk（选 A 案的最小垫片）
+    const rawPassthrough = upstreamPath === '/v1/responses';
+    const replyModel = modelName;
+    const chatId = `chatcmpl-${Date.now().toString(36)}`;
+    const sseWrite = (obj) => {
+      if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    };
+    let chatSentRole = false;
+    let finalized = false;   // 收尾只做一次（response.completed 与 stream close 都会触发）
+    let upstreamDone = false; // 上游正常结束（而非客户端提前断开）
+    // Chat 客户端要非流式、站却只给流式：把事件聚合成一个标准 chat.completion JSON 再返回
+    const aggregate = !rawPassthrough && !clientStream;
+    const aggText = [];
+    const aggReasoning = [];
+    const toolByItem = new Map(); // Responses item_id → { index, id, name, args }
+    const aggToolCalls = [];      // 非流式聚合用的 tool_calls
+    let toolSeq = 0;
+    const toolCallDelta = (rec, argsFragment, includeHead) => {
+      if (aggregate) {
+        let tc = aggToolCalls[rec.index];
+        if (!tc) { tc = aggToolCalls[rec.index] = { id: rec.id, type: 'function', function: { name: rec.name, arguments: '' } }; }
+        tc.function.arguments += argsFragment;
+        return;
+      }
+      if (!chatSentRole) { // 首个 chunk 必须是 role，否则部分客户端不认后续 tool_calls
+        chatSentRole = true;
+        sseWrite({
+          id: chatId, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: replyModel,
+          choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
+        });
+      }
+      const fn = includeHead ? { name: rec.name, arguments: argsFragment } : { arguments: argsFragment };
+      const piece = { index: rec.index, type: 'function', function: fn };
+      if (includeHead) piece.id = rec.id;
+      sseWrite({
+        id: chatId, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: replyModel,
+        choices: [{ index: 0, delta: { tool_calls: [piece] }, finish_reason: null }],
+      });
+    };
+    const registerTool = (item) => {
+      if (!item) return null;
+      const rec = { index: toolSeq++, id: item.call_id || item.id || `call_${toolSeq}`, name: item.name || '', args: '' };
+      toolByItem.set(item.id || rec.id, rec);
+      toolCallDelta(rec, item.arguments || '', true);
+      return rec;
+    };
+    const chatDelta = (delta, finish) => {
+      if (aggregate) { // 非流式客户端：只收集内容，不写 SSE
+        if (typeof delta.content === 'string') aggText.push(delta.content);
+        if (typeof delta.reasoning_content === 'string') aggReasoning.push(delta.reasoning_content);
+        return;
+      }
+      if (!chatSentRole) {
+        chatSentRole = true;
+        if (!delta.role) delta = { role: 'assistant', ...delta };
+      }
+      sseWrite({
+        id: chatId, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: replyModel,
+        choices: [{ index: 0, delta, finish_reason: finish || null }],
+      });
+    };
+    const finalizeResponsesStream = () => {
+      if (finalized || rawPassthrough) return;
+      finalized = true;
+      const u = parseResponsesUsageFromTail(responsesTail);
+      const hasTools = aggToolCalls.length > 0 || toolByItem.size > 0;
+      const finish = hasTools ? 'tool_calls' : 'stop';
+      if (aggregate) {
+        if (res.writableEnded || res.destroyed) return;
+        const msg = { role: 'assistant', content: aggText.join('') };
+        if (aggReasoning.length) msg.reasoning_content = aggReasoning.join('');
+        const calls = aggToolCalls.filter(Boolean);
+        if (calls.length) msg.tool_calls = calls;
+        const body = {
+          id: chatId, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: replyModel,
+          choices: [{ index: 0, message: msg, finish_reason: finish }],
+        };
+        if (u) body.usage = u;
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(body));
+        return;
+      }
+      if (upstreamDone && !chatSentRole) chatDelta({ content: '' });
+      chatDelta({}, finish);
+      if (u) sseWrite({ id: chatId, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: replyModel, choices: [], usage: u });
+      if (!res.writableEnded && !res.destroyed) res.write('data: [DONE]\n\n');
+      if (!res.writableEnded && !res.destroyed) res.end();
+    };
+    const transformResponsesStream = () => {
+      let buf = '';
+      let curEvent = '';
+      stream.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).replace(/\r$/, '');
+          buf = buf.slice(nl + 1);
+          if (line.startsWith('event:')) { curEvent = line.slice(6).trim(); continue; }
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          let ev;
+          try { ev = JSON.parse(data); } catch (e) { continue; }
+          const type = ev.type || curEvent;
+          if (type === 'response.output_text.delta' && typeof ev.delta === 'string' && ev.delta) {
+            chatDelta({ content: ev.delta });
+          } else if (type === 'response.reasoning_summary_text.delta' && typeof ev.delta === 'string' && ev.delta) {
+            chatDelta({ reasoning_content: ev.delta });
+          } else if (type === 'response.output_item.added' && ev.item && ev.item.type === 'function_call') {
+            registerTool(ev.item); // 工具调用开始：先发 tool_calls 头部（id/name）
+          } else if (type === 'response.function_call_arguments.delta' && typeof ev.delta === 'string' && ev.delta) {
+            const rec = toolByItem.get(ev.item_id);
+            if (rec) { rec.args += ev.delta; toolCallDelta(rec, ev.delta, false); }
+          } else if (type === 'response.output_item.done' && ev.item && ev.item.type === 'function_call') {
+            // 兜底：上游没发 arguments.delta、只在 done 里带完整参数时补一次
+            let rec = toolByItem.get(ev.item.id);
+            if (!rec) rec = registerTool(ev.item);
+            else if (!rec.args && ev.item.arguments) { rec.args = ev.item.arguments; toolCallDelta(rec, ev.item.arguments, false); }
+          } else if (type === 'response.completed' || type === 'response.incomplete') {
+            finalizeResponsesStream();
+          } else if (type === 'response.failed' || type === 'error') {
+            const msg = (ev.response && ev.response.error && ev.response.error.message) || ev.message || '上游返回错误';
+            sseWrite({ error: { message: msg, type: 'upstream_error' } });
+            finalizeResponsesStream();
+          }
+        }
+      });
+    };
+    // 上游正常结束：标记后收尾（Responses 事件流可能没发 response.completed，兜底一次）
+    stream.on('end', () => { upstreamDone = true; finalizeResponsesStream(); });
+    if (rawPassthrough) {
+      stream.pipe(res); // 客户端自己就说 Responses：原样透传，一个字节都不改
+    } else {
+      transformResponsesStream(); // Chat 客户端：把 Responses 事件转成 chat.completion.chunk
+    }
     // 客户端断开 → 销毁上游连接（修复连接泄漏挤爆连接池的问题）
-    res.on('close', () => { if (!stream.destroyed) stream.destroy(); });
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+      if (isResponses) finalizeResponsesStream();
+    });
+    // 单轮性能落账：只记这一次交互的实际那一跳（失败换站的那几跳不记）
+    res.on('close', () => {
+      const endAt = Date.now();
+      let tout = 0;
+      if (isResponses) {
+        const u = parseResponsesUsageFromTail(responsesTail);
+        tout = (u && u.completion_tokens) || 0;
+      } else {
+        try { const u = parseUsageObjectFromTail(); if (u) tout = u.completion_tokens || 0; } catch (e) {}
+      }
+      let first = streamInfo.firstTokenAt;
+      if (!first && streamInfo.chunks >= 1) first = streamInfo.lastChunkAt; // 只有一个 chunk
+      const tps = tout > 0 && first ? tout / Math.max(0.001, (endAt - first) / 1000) : null;
+      recordTurn({
+        t: endAt, model: modelName, provider: cand.provider, stream: true,
+        ms: endAt - t0,
+        ttft: first ? first - t0 : null,
+        tps: tps != null ? Math.round(tps * 10) / 10 : null,
+        out: tout || null,
+      });
+    });
     return;
   }
 
@@ -1968,9 +2393,28 @@ server = http.createServer((req, res) => {
         markProviderSuccess(cand.provider);
         markModelSuccess(modelName);
         console.log(`  ✅ ${cand.provider} [${result.statusCode}] model=${modelName}`);
+        // 终判依据：finish_reason / 输出字数（length = 被上限截断，游戏解析不出完整结构）
+        try {
+          const j = JSON.parse(result.body);
+          const ch = (j.choices && j.choices[0]) || {};
+          const content = (ch.message && ch.message.content) || '';
+          const hasTool = !!(ch.message && ch.message.tool_calls && ch.message.tool_calls.length);
+          console.log(`  🏁 ${cand.provider} [${result.statusCode}] finish=${ch.finish_reason || '?'} 输出=${content.length}字${hasTool ? ' 含tool_calls' : ''}`);
+        } catch (e) { console.log(`  🏁 ${cand.provider} [${result.statusCode}] 响应非 JSON（${e.message}）`); }
         res.writeHead(result.statusCode, result.headers);
         res.end(result.body);
         recordClientResult(true);
+        // 非流式：拿不到真实的 TTFT（整块一次返回），TTFT 记 null；TPS = 输出 token ÷ 总用时
+        {
+          const tout = (usage && usage.completion_tokens) || 0;
+          const ms = Date.now() - t0;
+          recordTurn({
+            t: Date.now(), model: modelName, provider: cand.provider, stream: false,
+            ms, ttft: null,
+            tps: tout > 0 && ms > 0 ? Math.round(tout / (ms / 1000) * 10) / 10 : null,
+            out: tout || null,
+          });
+        }
         return;
       }
 

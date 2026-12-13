@@ -134,6 +134,13 @@ tbody tr:nth-child(even) { background: color-mix(in srgb, var(--chip) 35%, trans
 tbody tr { transition: background .12s; }
 tbody tr:hover { background: var(--hover); }
 td.wrap { white-space: normal; word-break: break-all; }
+/* 拖拽排序：抓手列 + 拖动中/落点提示 */
+td.drag-col { cursor: grab; width: 1.6em; color: var(--muted); user-select: none; text-align: center; }
+td.drag-col:active { cursor: grabbing; }
+.drag-handle { font-size: 1.1em; letter-spacing: -2px; }
+tbody tr.dragging { opacity: .45; }
+tbody tr.drop-above { box-shadow: inset 0 2px 0 0 var(--accent, #3b82f6); }
+tbody tr.drop-below { box-shadow: inset 0 -2px 0 0 var(--accent, #3b82f6); }
 /* 细滚动条 */
 .table-wrap::-webkit-scrollbar, .chat-box::-webkit-scrollbar, .log-box::-webkit-scrollbar, .model-checks::-webkit-scrollbar { height: 8px; width: 8px; }
 .table-wrap::-webkit-scrollbar-thumb, .chat-box::-webkit-scrollbar-thumb, .log-box::-webkit-scrollbar-thumb, .model-checks::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
