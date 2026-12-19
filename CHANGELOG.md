@@ -2,7 +2,44 @@
 
 本文件记录 One-Relay 的重要变更，最新在前。更详细的设计说明见 [docs/DESIGN.md](docs/DESIGN.md)。
 
+## 2026-12-20
+
+### 修复「限流停用(0点恢复)」从未真正生效
+
+- 现象：429 累计 2 次提醒后日志出现 `限流停用 <站名> 写入失败: 配置必须是非空数组`，站点实际未被停用，面板也从不显示「限流停用(0点恢复)」标签。12-13 起每次触发都如此。
+- 根因：`suspendProviderForQuota(name, list)` 里把读到的数组存成 `src`，写盘却仍用参数 `list`（`writeProviders(list)`）；`markProvider429` 调用时只传站名，`list` 为 `undefined`，被 `validateProviders` 拒绝。
+- 修复：改为 `writeProviders(src)`。
+- 测试：新增 `quota-suspend-write` 组（不传 list 参数时停用真正落盘、`disabledBy:'quota'`、`quotaSuspendedAt`、`.bak` 备份、幂等、显式 list 参数同样落盘）。全套 208 项通过；平滑重启后 `/v1/models` 200、12 个模型。
+
+## 2026-12-18
+
+### 请求历史增加「输出速度」列
+
+- 「最近请求」表新增 **速度** 列，显示每条上游尝试的 TPS（如 `42.1 t/s`），鼠标悬浮可看该次输出 token 数；失败/上游未返回 usage 的条目显示 `—`。
+- 口径与 Token 悬浮窗（`turn-stats`）一致：流式 = 输出 token ÷（首 token → 结束），不含首 token 前的等待与思考；非流式没有独立首 token 时刻，= 输出 token ÷ 总耗时。
+- 后端：`recordAttempt(..., extra)` 新增可选 `{out, tps}` 写入 `reqHistory`；流式抽出 `streamSpeed(endAt)` 供记录与 `recordTurn` 共用，避免两处口径漂移；非流式用响应 `usage.completion_tokens` 现算。
+- 兼容：历史文件里的旧条目没有 `tps` 字段，面板显示 `—`，无需迁移。
+
 ## 2026-12-14
+
+### 安全边界、流健康与管理面板加固
+
+- `bindLan=true` 时仅将 `/v1/*` 暴露给局域网；管理页面和 `/admin/*` 仍校验 loopback TCP 来源、Host、Origin/Referer 协议/主机/端口，并拒绝 userinfo。
+- `/v1/*` 对声明长度与 chunked 请求均按字节限制 20 MiB；请求诊断不输出 prompt，429 日志只记录响应字节数。
+- Provider/settings 启动和热加载统一验证；provider 状态构造后原子替换，删除站点清理关联健康/探活/限流状态；失败保留旧运行态。探活间隔受 Node timer 上限约束。
+- SSE 健康计数按终态更新：completed 记成功、failed/异常断流记失败、显式 incomplete 中性处理；客户端取消不影响 provider 健康、评分或失败统计；每次 failover 发送重新原子预占速率窗口。
+- 面板动态角色/action 白名单与文本转义；异步探测/保存通过 modal generation 防止旧回调写入新弹窗。Provider 改名按原名称合并、拒绝冲突并同步迁移 priority。
+- Supervisor 只接受 HTTP 200 且符合 `/v1/models` JSON 契约的有限响应为健康，并避免旧进程的延迟探测误杀新进程；维护脚本精确匹配项目脚本路径、停止失败即中止、回滚验证备份哈希与 API 健康。
+- `make-release.ps1` 支持项目外临时输出目录验证、先预检后删除目标；被忽略的 `sync-github.cjs` 补用户目录 gh 路径和敏感检查，不运行也不入库。
+- 验证：`node tests/run-tests.js` **198 项单元/配置断言 + 47 项 mock HTTP 集成检查通过**；JS 语法与 PowerShell AST 检查通过。维护/回滚脚本与同步工具未执行；未调用真实 Provider、未启动/停止真实服务、未推送。
+
+### Windows 看护与发布脚本安全修整
+
+- 看护进程保存并取消待执行的重启 timer；已有 router 进程时不重复启动，子进程命令行使用当前项目的 router.js 完整路径。
+- 重启、切换、回滚脚本按当前项目脚本路径筛选进程；切换验收读取当前 API Key。回滚只接受同级 `router-proxy-backup-20260816/router.js`，先检查备份存在且非空，恢复后通过 `/v1/models` 健康检查才报告成功。
+- `start-hidden.vbs` 从 `%USERPROFILE%\\nodejs\\node.exe` 查找用户级 Node.js。
+- 发布包构建先检查全部依赖和白名单文件中的疑似凭证，再只清理 `dist/one-relay`；预检失败时保留现有发布目录。
+- 本地忽略的 `sync-github.cjs` 使用 `__dirname` 和 PATH 中的 `gh`；开始网络同步前拒绝敏感路径、符号链接及疑似凭证，不纳入仓库。
 
 ### 支持只跑 Responses 协议的站（如 gtp / jarvisai.to 的 gpt-6.3-astra）
 

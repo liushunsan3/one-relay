@@ -11,6 +11,15 @@ const { spawnSync } = require('child_process');
 const ROOT = path.join(__dirname, '..');
 const routerSrc = fs.readFileSync(path.join(ROOT, 'router.js'), 'utf8');
 const appSrc = fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8');
+const supervisorSrc = fs.readFileSync(path.join(ROOT, 'supervisor.js'), 'utf8');
+const escapeHtmlStart = appSrc.indexOf('function escapeHtml(');
+const escapeHtmlEnd = appSrc.indexOf('\nfunction fmtTime', escapeHtmlStart);
+if (escapeHtmlStart < 0 || escapeHtmlEnd < 0) throw new Error('escapeHtml source block not found');
+const escapeHtmlSrc = appSrc.slice(escapeHtmlStart, escapeHtmlEnd);
+const actionLabelsStart = appSrc.indexOf('const PROPOSAL_ACTION_LABELS =');
+const actionLabelsEnd = appSrc.indexOf('\n});', actionLabelsStart);
+if (actionLabelsStart < 0 || actionLabelsEnd < 0) throw new Error('proposal action labels source block not found');
+const actionLabelsSrc = appSrc.slice(actionLabelsStart, actionLabelsEnd + 3);
 
 // ---------- 提取工具 ----------
 function extractFn(src, name) {
@@ -203,6 +212,53 @@ runGroup('429-suspend', `
 `);
 
 // ================================================================
+// 组3b：限额停用真正落盘 suspendProviderForQuota（回归：writeProviders(src) 写错参数就停不了站）
+// ================================================================
+runGroup('quota-suspend-write', `
+  const os = require('os');
+  const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), 'one-relay-suspend-'));
+  const configPath = path.join(tmpdir, 'providers.json');
+  fs.writeFileSync(configPath, JSON.stringify([
+    { name: 'A', baseUrl: 'https://a.example/v1', key: 'k', models: ['m'], enabled: true },
+    { name: 'B', baseUrl: 'https://b.example/v1', key: 'k', models: ['m'], enabled: true }
+  ]), 'utf8');
+  const PROVIDERS = { A: { enabled: true }, B: { enabled: true } };
+  const atomicWrite = (file, data) => fs.writeFileSync(file, data);
+  const computeProviderScore = () => {};
+  const addChangelog = () => {};
+  const notified = [];
+  const sendNotify = (m) => notified.push(m);
+  const R429_SUSPEND_AFTER = 2;
+  ${extractFn(routerSrc, 'validateProviders')}
+  ${extractFn(routerSrc, 'backupProviders')}
+  ${extractFn(routerSrc, 'writeProviders')}
+  ${extractFn(routerSrc, 'todayKey')}
+  ${extractFn(routerSrc, 'suspendProviderForQuota')}
+
+  // markProvider429 的调用方式：只传站名，不传 list
+  suspendProviderForQuota('A');
+  const after = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  const a = after.find(p => p.name === 'A'), b = after.find(p => p.name === 'B');
+  ok(a.enabled === false, '★限额停用要真正写盘：无 list 参数也必须停用该站');
+  eq(a.disabledBy, 'quota', '限额停用标记 disabledBy=quota（面板显示「限流停用」）');
+  ok(!!a.quotaSuspendedAt, '记录停用日期（0 点恢复判据）');
+  ok(b.enabled === true, '未触发的站不受影响');
+  eq(PROVIDERS.A.enabled, false, '同步内存状态（不等热加载）');
+  eq(notified.length, 1, '停用后发提醒');
+  eq(fs.existsSync(configPath + '.bak'), true, '写盘前生成 .bak 备份');
+
+  // 幂等：已停用的站不重复处理、不重复提醒
+  suspendProviderForQuota('A');
+  eq(notified.length, 1, '已停用的站不重复提醒');
+  eq(JSON.parse(fs.readFileSync(configPath, 'utf8')).find(p => p.name === 'A').enabled, false, '重复调用保持停用');
+
+  // 显式传入 list 时也写同一份
+  const explicit = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  suspendProviderForQuota('B', explicit);
+  eq(JSON.parse(fs.readFileSync(configPath, 'utf8')).find(p => p.name === 'B').enabled, false, '显式 list 参数同样落盘');
+`);
+
+// ================================================================
 // 组4：长期记忆近似去重 isDuplicateFact
 // ================================================================
 runGroup('memory-dedup', `
@@ -385,6 +441,10 @@ runGroup('misc-router', `
   ${extractFn(routerSrc, 'maskKey')}
   ${extractFn(routerSrc, 'validateProviders')}
   ${extractFn(routerSrc, 'normalizeBase')}
+  ${extractFn(routerSrc, 'isValidProbeInterval')}
+  ${extractFn(routerSrc, 'validateSettings')}
+  ${extractConsts(routerSrc, 'MAX_TIMER_MS')}
+  ${extractConsts(routerSrc, 'MAX_PROBE_INTERVAL_MIN')}
 
   eq(maskKey('sk-abcdefghijklmnop'), 'sk-***mnop', '长key首3尾4脱敏');
   eq(maskKey('12345678'), '***', '8字符key全遮');
@@ -393,18 +453,100 @@ runGroup('misc-router', `
   eq(validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'], api: 'responses' }]), null, 'Responses provider 配置通过');
   ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'], api: 'unknown' }]) === 'string', '未知 provider api 协议报错');
   ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: [] }]) === 'string', '空models报错');
+  ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k' }]) === 'string', '缺失models报错');
+  ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: [1] }]) === 'string', '非字符串models报错');
+  ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'], aliases: [] }]) === 'string', 'aliases数组报错');
+  ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'], rps: -1 }]) === 'string', '负rps报错');
   ok(typeof validateProviders([]) === 'string', '空列表报错');
   ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'] }, { name: 'a', baseUrl: 'https://y.com/v1', key: 'k', models: ['m'] }]) === 'string', '重名报错');
+  ok(typeof validateProviders([{ name: '__proto__', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'] }]) === 'string', '原型敏感 provider 名称报错');
+  ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://user:pass@x.com/v1', key: 'k', models: ['m'] }]) === 'string', '带userinfo的上游URL报错');
+  ok(typeof validateProviders([{ name: 'a', baseUrl: 'https://x.com/v1', key: 'k', models: ['m'], aliases: { alias: 1 } }]) === 'string', '非字符串别名目标报错');
+  eq(validateSettings({ apiKey: 'fixture-key', priority: ['a'], bindLan: true, probeIntervalMin: 30, assistant: { baseUrl: '', key: '', model: '' } }), null, '合法 settings 通过校验');
+  ok(typeof validateSettings({ bindLan: 'true' }) === 'string', '非布尔 bindLan 报错');
+  ok(typeof validateSettings({ priority: ['a', 1] }) === 'string', '含非字符串的 priority 报错');
+  ok(typeof validateSettings({ assistant: [] }) === 'string', 'assistant 数组报错');
   eq(normalizeBase('https://x.com/v1/'), 'https://x.com/v1', '尾斜杠去除');
+`);
+
+// ================================================================
+// 组6b：管理来源、探活定时器边界与限流预占
+// ================================================================
+runGroup('admin-and-scheduling-guards', `
+  ${extractFn(routerSrc, 'isLoopbackAddress')}
+  ${extractFn(routerSrc, 'isLoopbackRequest')}
+  ${extractFn(routerSrc, 'adminAllowed')}
+  ${extractFn(routerSrc, 'needsBindRetry')}
+  ${extractFn(routerSrc, 'isValidProbeInterval')}
+  ${extractConsts(routerSrc, 'MAX_TIMER_MS')}
+  ${extractConsts(routerSrc, 'MAX_PROBE_INTERVAL_MIN')}
+  const MY_PORT = 3099;
+  eq(isLoopbackAddress('127.0.0.1'), true, 'IPv4 loopback accepted');
+  eq(isLoopbackAddress('::1'), true, 'IPv6 loopback accepted');
+  eq(isLoopbackAddress('::ffff:127.0.0.1'), true, 'IPv4-mapped IPv6 loopback accepted');
+  eq(isLoopbackAddress('192.168.1.2'), false, 'LAN address rejected as admin source');
+  const localReq = { socket: { remoteAddress: '::ffff:127.0.0.1' }, headers: { host: 'localhost:3099' } };
+  eq(adminAllowed(localReq), true, 'local admin request without Origin accepted');
+  eq(isLoopbackRequest({ ...localReq, headers: { host: '127.0.0.1:3099' } }), true, 'IPv4 loopback Host accepted');
+  eq(isLoopbackRequest({ ...localReq, headers: { host: '[::1]:3099' } }), true, 'IPv6 loopback Host accepted');
+  eq(isLoopbackRequest({ ...localReq, headers: { host: 'attacker@localhost:3099' } }), false, 'Host userinfo rejected');
+  eq(adminAllowed({ ...localReq, headers: { ...localReq.headers, origin: 'http://localhost.attacker.example:3099' } }), false, 'lookalike Origin rejected');
+  eq(adminAllowed({ ...localReq, headers: { ...localReq.headers, origin: 'http://localhost:3100' } }), false, 'wrong Origin port rejected');
+  eq(adminAllowed({ ...localReq, headers: { ...localReq.headers, origin: 'http://attacker@localhost:3099' } }), false, 'Origin userinfo rejected');
+  eq(adminAllowed({ ...localReq, headers: { ...localReq.headers, origin: 'https://localhost:3099' } }), false, 'non-HTTP Origin rejected');
+  eq(needsBindRetry('0.0.0.0', '127.0.0.1', '0.0.0.0'), false, 'failed listener target is not retried repeatedly');
+  eq(needsBindRetry('127.0.0.1', '127.0.0.1', null), false, 'current listener target is not retried');
+  eq(needsBindRetry('127.0.0.2', '127.0.0.1', '0.0.0.0'), true, 'newer bind target can be retried once');
+  eq(isValidProbeInterval(1), true, 'minimum probe interval accepted');
+  eq(isValidProbeInterval(MAX_PROBE_INTERVAL_MIN), true, 'largest timer-safe probe interval accepted');
+  eq(isValidProbeInterval(MAX_PROBE_INTERVAL_MIN + 1), false, 'interval above timer clamp rejected');
+  eq(isValidProbeInterval(1.5), false, 'fractional interval rejected');
+  const PROVIDERS = { A: { rps: 1, rpm: 1 } };
+  const rpsWindow = {}, rpmWindow = {};
+  ${extractFn(routerSrc, 'canSendNow')}
+  ${extractFn(routerSrc, 'markSent')}
+  ${extractFn(routerSrc, 'reserveSendSlot')}
+  eq(reserveSendSlot('A'), true, 'first request atomically reserves a slot');
+  eq(reserveSendSlot('A'), false, 'second request sees reserved RPS/RPM slot');
 `);
 
 // ================================================================
 // 组7：前端 scanJsonObjects / extractName / normUrl
 // ================================================================
 runGroup('frontend', `
+  ${escapeHtmlSrc}
+  ${extractConsts(appSrc, 'CHAT_ROLE_CLASSES')}
+  ${actionLabelsSrc}
+  ${extractFn(appSrc, 'chatRoleClass')}
+  ${extractFn(appSrc, 'proposalActionLabel')}
+  ${extractFn(appSrc, 'setModelOptions')}
+  ${extractFn(appSrc, 'isCurrentModal')}
   ${extractFn(appSrc, 'scanJsonObjects')}
   ${extractFn(appSrc, 'extractName')}
   ${extractFn(appSrc, 'normUrl')}
+
+  eq(escapeHtml('<img src=x onerror=alert(1)>'), '&lt;img src=x onerror=alert(1)&gt;', 'HTML payload is escaped');
+  const attrChars = '"' + String.fromCharCode(39) + '&';
+  eq(escapeHtml(attrChars), '&quot;&#39;&amp;', 'HTML attribute characters are escaped');
+  eq(chatRoleClass('user'), 'user', 'known user chat role is allowed');
+  eq(chatRoleClass('assistant'), 'assistant', 'known assistant chat role is allowed');
+  eq(chatRoleClass('constructor'), null, 'constructor chat role is rejected');
+  eq(chatRoleClass('__proto__'), null, 'prototype chat role is rejected');
+  eq(proposalActionLabel('add'), '➕ 新增', 'known proposal action is labeled');
+  eq(proposalActionLabel('update'), '✏️ 更新', 'known update action is labeled');
+  eq(proposalActionLabel('delete'), '🗑️ 删除', 'known delete action is labeled');
+  eq(proposalActionLabel('constructor'), '未知操作', 'constructor proposal action is rejected');
+  eq(proposalActionLabel('__proto__'), '未知操作', 'prototype proposal action is rejected');
+  let modalGeneration = 4;
+  eq(isCurrentModal(4), true, 'current modal generation is accepted');
+  eq(isCurrentModal(3), false, 'stale modal generation is rejected');
+  const document = { createElement: () => ({}) };
+  const select = { textContent: 'old', options: [], appendChild(option) { this.options.push(option); } };
+  const htmlModel = '<img src=x onerror=alert(1)>';
+  setModelOptions(select, [htmlModel]);
+  eq(select.textContent, '', 'model selector is cleared without HTML parsing');
+  eq(select.options[0].value, htmlModel, 'model option value is assigned as a string');
+  eq(select.options[0].textContent, htmlModel, 'model option label is assigned as text');
 
   eq(scanJsonObjects('{"tool":"status"}').length, 1, '单JSON提取');
   eq(scanJsonObjects('先 {"tool":"probe"} 再 {"tool":"status"}').length, 2, '多JSON提取');
@@ -429,16 +571,62 @@ runGroup('frontend', `
 `);
 
 // ================================================================
-// 组8：providers.json 实盘配置健康检查（非法配置会直接拖垮热加载）
+// 组7b：模态替换或关闭时结算旧确认框
 // ================================================================
-runGroup('live-config', `
-  const fs2 = require('fs');
-  const p2 = JSON.parse(fs2.readFileSync(${JSON.stringify(path.join(ROOT, 'providers.json'))}, 'utf8'));
+runGroup('modal-cancellation', `
+  class Promise {
+    constructor(executor) { this.value = 'pending'; executor(value => { this.value = value; }); }
+  }
+  let modalGeneration = 0;
+  let modalCancel = null;
+  const elements = {
+    '#modalBody': { innerHTML: '' },
+    '#modalRoot': { hidden: true, classList: {
+      add() { elements['#modalRoot'].hidden = true; },
+      remove() { elements['#modalRoot'].hidden = false; },
+    }, addEventListener() {} },
+    '#cfNo': {},
+    '#cfYes': {},
+  };
+  const $ = selector => elements[selector];
+  ${escapeHtmlSrc}
+  ${extractFn(appSrc, 'isCurrentModal')}
+  ${extractFn(appSrc, 'openModal')}
+  ${extractFn(appSrc, 'closeModal')}
+  ${extractFn(appSrc, 'confirmDlg')}
+
+  const replacedPrompt = confirmDlg('old', 'confirm?');
+  openModal('<p>new modal</p>');
+  eq(replacedPrompt.value, false, 'replacing a confirm modal resolves it as cancelled');
+  eq(elements['#modalRoot'].hidden, false, 'replacement modal remains open after old cancellation');
+  const closedPrompt = confirmDlg('another', 'confirm?');
+  closeModal();
+  eq(closedPrompt.value, false, 'closing a confirm modal resolves it as cancelled');
+  eq(elements['#modalRoot'].hidden, true, 'closing confirm leaves modal root hidden');
+`);
+
+// ================================================================
+// 组7c：Supervisor 健康响应必须匹配 models API 契约
+// ================================================================
+runGroup('supervisor-health', `
+  ${extractFn(supervisorSrc, 'isHealthyModelsResponse')}
+  eq(isHealthyModelsResponse(200, '{"object":"list","data":[]}'), true, 'empty models list is healthy');
+  eq(isHealthyModelsResponse(200, '{"object":"list","data":[{"id":"m"}]}'), true, 'models response shape is healthy');
+  eq(isHealthyModelsResponse(200, '{"ok":true}'), false, 'unrelated HTTP 200 body is not healthy');
+  eq(isHealthyModelsResponse(503, '{"object":"list","data":[]}'), false, 'non-200 models response is not healthy');
+  eq(isHealthyModelsResponse(200, 'not-json'), false, 'malformed models response is not healthy');
+`);
+
+// ================================================================
+// 组8：可重复的配置夹具（不依赖 .gitignore 中的个人 providers/settings）
+// ================================================================
+runGroup('config-fixtures', `
+  const fixture = [{ name: 'fixture', baseUrl: 'https://fixture.example/v1', key: 'fixture-key', models: ['fixture-model'], aliases: {}, api: 'responses', enabled: true }];
   ${extractFn(routerSrc, 'validateProviders')}
-  eq(validateProviders(p2), null, '本地 providers.json 通过校验');
-  const s2 = JSON.parse(fs2.readFileSync(${JSON.stringify(path.join(ROOT, 'settings.json'))}, 'utf8'));
-  ok(Array.isArray(s2.priority), 'settings.priority 是数组');
-  ok(typeof s2.bindLan === 'boolean', 'settings.bindLan 是布尔');
+  eq(validateProviders(fixture), null, '仓库内固定 provider fixture 通过校验');
+  const fixtureSettings = { apiKey: 'fixture-key', priority: ['fixture'], bindLan: false, probeIntervalMin: 30 };
+  ok(Array.isArray(fixtureSettings.priority), 'fixture settings.priority 是数组');
+  ok(typeof fixtureSettings.bindLan === 'boolean', 'fixture settings.bindLan 是布尔');
 `);
 
 // ---------- 汇总 ----------

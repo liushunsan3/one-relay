@@ -16,7 +16,29 @@ const APP_DIR = __dirname;
 const TAG = process.env.RP_PORT && process.env.RP_PORT !== '3099' ? process.env.RP_PORT : 'main';
 const MY_PORT = parseInt(process.env.RP_PORT || '3099', 10);
 const UPSTREAM_TIMEOUT = 600000;
+const MAX_CLIENT_BODY_BYTES = 20 * 1024 * 1024;
+const MAX_TIMER_MS = 2147483647;
+const MAX_PROBE_INTERVAL_MIN = Math.floor(MAX_TIMER_MS / 60000);
 const startedAt = Date.now();
+
+function isValidProbeInterval(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= MAX_PROBE_INTERVAL_MIN;
+}
+
+function validateSettings(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'settings 必须是对象';
+  if (value.probeIntervalMin !== undefined && !isValidProbeInterval(value.probeIntervalMin)) return `probeIntervalMin 必须是 1 到 ${MAX_PROBE_INTERVAL_MIN} 之间的整数`;
+  if (value.priority !== undefined && (!Array.isArray(value.priority) || value.priority.some(name => typeof name !== 'string'))) return 'priority 必须是字符串数组';
+  if (value.bindLan !== undefined && typeof value.bindLan !== 'boolean') return 'bindLan 必须是布尔值';
+  for (const flag of ['autoKick', 'smartRouting']) if (value[flag] !== undefined && typeof value[flag] !== 'boolean') return `${flag} 必须是布尔值`;
+  if (value.apiKey !== undefined && (typeof value.apiKey !== 'string' || !value.apiKey || value.apiKey.length > 4096)) return 'apiKey 必须是 1 到 4096 字符的字符串';
+  if (value.assistant !== undefined) {
+    if (!value.assistant || typeof value.assistant !== 'object' || Array.isArray(value.assistant)) return 'assistant 必须是对象';
+    for (const key of ['baseUrl', 'key', 'model']) if (value.assistant[key] !== undefined && typeof value.assistant[key] !== 'string') return `assistant.${key} 必须是字符串`;
+  }
+  return null;
+}
 
 // 全局未捕获异常处理：防止任何遗漏的 Promise rejection 导致进程退出（Node 15+ 默认行为）
 process.on('unhandledRejection', (reason) => {
@@ -47,11 +69,19 @@ if (!fs.existsSync(configPath)) {
   try { atomicWrite(configPath, JSON.stringify([], null, 2)); } catch (e) {}
   console.log('🆕 未检测到 providers.json，已生成空配置：请打开管理面板添加中转站（或直接把地址+key 贴给 AI 助手）');
 }
-const providerList = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+let providerList = [];
+try {
+  const loaded = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+  if (!Array.isArray(loaded)) throw new Error('配置必须是数组');
+  const err = loaded.length ? validateProviders(loaded) : null;
+  if (err) throw new Error(err);
+  providerList = loaded;
+} catch (e) {
+  console.log(`❌ providers.json 启动校验失败，未加载任何站点；保留原文件供修复: ${e.message}`);
+}
 
-const PROVIDERS = {};
 function loadProviders(list) {
-  const map = {};
+  const map = Object.create(null);
   for (const p of list) {
     map[p.name] = {
       baseUrl: p.baseUrl, key: p.key, models: p.models, aliases: p.aliases || {}, enabled: p.enabled !== false,
@@ -60,13 +90,10 @@ function loadProviders(list) {
       passthroughExtras: p.passthroughExtras === true, // 透传客户端原始字段（含非标准参数），见 sanitizeBody
       api: p.api === undefined ? 'chat' : p.api,
     };
-    if (!['chat', 'responses'].includes(map[p.name].api)) {
-      throw new Error(`${p.name}: api 只能是 "chat" 或 "responses"`);
-    }
   }
   return map;
 }
-Object.assign(PROVIDERS, loadProviders(providerList));
+let PROVIDERS = loadProviders(providerList);
 
 // ============ settings 配置（热加载） ============
 const settingsPath = path.join(APP_DIR, 'settings.json');
@@ -80,9 +107,16 @@ let settings = {
   bindLan: false,       // 局域网访问开关（true 监听 0.0.0.0，同 WiFi 设备可访问；false 仅监听 127.0.0.1）
 };
 try {
-  settings = { ...settings, ...JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) };
+  const loadedSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+  const err = validateSettings(loadedSettings);
+  if (err) throw new Error(err);
+  settings = { ...settings, ...loadedSettings };
 } catch (e) {
-  console.log(`settings.json 读取失败，使用默认配置: ${e.message}`);
+  console.log(`settings.json 读取或校验失败，使用默认配置: ${e.message}`);
+}
+if (!isValidProbeInterval(settings.probeIntervalMin)) {
+  console.log(`probeIntervalMin 无效，回退到默认值 ${30}`);
+  settings.probeIntervalMin = 30;
 }
 // 首次运行：无 settings 则落盘默认值，方便用户直接编辑
 if (!fs.existsSync(settingsPath)) {
@@ -95,7 +129,11 @@ fs.watchFile(settingsPath, { interval: 1000 }, () => {
   settingsReloadTimer = setTimeout(() => {
     try {
       const fresh = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
-      settings = { ...settings, ...fresh };
+      const err = validateSettings(fresh);
+      if (err) throw new Error(err);
+      const next = { ...settings, ...fresh };
+      if (!isValidProbeInterval(next.probeIntervalMin)) throw new Error('probeIntervalMin 无效');
+      settings = next;
       scheduleProbe();
       applyBindLan(); // bindLan 开关变化 → 运行时切换监听地址
       broadcast('status'); // bindLan/apiKey/优先级等设置变化 → 面板实时刷新
@@ -142,6 +180,9 @@ function accessBaseUrl() {
 let server = null; // http.Server 实例（createServer 处赋值，供 applyBindLan 重绑监听）
 let rebinding = false; // 切换进行中标志：串行化 close→listen，防止并发 listen 触发 ERR_SERVER_ALREADY_LISTEN
 let pendingHost = null; // 切换期间积累的最新目标，当前切换完成后继续串行处理
+function needsBindRetry(retryHost, currentHost, failedHost) {
+  return retryHost !== currentHost && retryHost !== failedHost;
+}
 function applyBindLan() {
   if (!server) return; // 尚未创建/监听
   const want = desiredHost();
@@ -151,31 +192,63 @@ function applyBindLan() {
 }
 function doRebind(want) {
   rebinding = true;
-  const from = currentHost === '0.0.0.0' ? '局域网可访问' : '仅本机';
-  currentHost = want;
+  const previousHost = currentHost;
+  const from = previousHost === '0.0.0.0' ? '局域网可访问' : '仅本机';
   console.log(`\n🌐 监听地址切换: ${from} → ${want === '0.0.0.0' ? '局域网可访问' : '仅本机'} (${want}:${MY_PORT})\n`);
-  const handleError = (err) => {
-    server.removeListener('error', handleError);
+  const closeTimer = setTimeout(() => {
+    // closeAllConnections 仅能作用于旧 listener；绝不让延迟回调关闭新 listener 的连接。
+    if (rebinding && !server.listening && typeof server.closeAllConnections === 'function') {
+      try { server.closeAllConnections(); } catch (e) {}
+    }
+  }, 200);
+  closeTimer.unref();
+  const retryDesired = (failedHost = null) => {
+    const retry = pendingHost || desiredHost();
+    pendingHost = null;
+    if (needsBindRetry(retry, currentHost, failedHost)) {
+      setTimeout(() => applyBindLan(), 1000).unref();
+    }
+  };
+  const restoreError = (err) => {
+    server.removeListener('error', restoreError);
     rebinding = false;
     pendingHost = null;
-    console.log(`  ⚠️ 重绑监听失败: ${err && (err.code || err.message)}（服务可能停摆，请重启恢复）`);
+    console.log(`  ❌ 恢复旧监听地址也失败: ${err && (err.code || err.message)}（请重启服务）`);
+    broadcast('status');
   };
+  const restorePrevious = (cause) => {
+    server.removeListener('error', handleError);
+    clearTimeout(closeTimer);
+    console.log(`  ⚠️ 新监听地址失败，尝试恢复 ${previousHost}:${MY_PORT}: ${cause && (cause.code || cause.message)}`);
+    server.once('error', restoreError);
+    try {
+      server.listen(MY_PORT, previousHost, () => {
+        server.removeListener('error', restoreError);
+        currentHost = previousHost;
+        rebinding = false;
+        console.log(`  ↩️ 已恢复监听 ${currentHost}:${MY_PORT}`);
+        broadcast('status');
+        retryDesired(want);
+      });
+    } catch (err) { restoreError(err); }
+  };
+  const handleError = (err) => restorePrevious(err);
   server.close(() => {
-    server.on('error', handleError);   // listen 失败兜底（EADDRINUSE 等）
-    server.listen(MY_PORT, currentHost, () => {
-      server.removeListener('error', handleError);
-      rebinding = false;
-      console.log(`✅ 已重新监听 ${currentHost}:${MY_PORT}`);
-      if (pendingHost && pendingHost !== currentHost) {   // 切换期间又积累了新目标 → 继续串行切换
-        const next = pendingHost;
-        pendingHost = null;
-        doRebind(next);
-      }
-    });
+    server.once('error', handleError);
+    try {
+      server.listen(MY_PORT, want, () => {
+        server.removeListener('error', handleError);
+        clearTimeout(closeTimer);
+        currentHost = want;
+        rebinding = false;
+        console.log(`✅ 已重新监听 ${currentHost}:${MY_PORT}`);
+        broadcast('status');
+        retryDesired();
+      });
+    } catch (err) { restorePrevious(err); }
   });
-  // 停止接受新连接后尽快释放旧连接，使 close 回调及时触发（切换瞬间中断进行中的流式请求可接受）
-  if (typeof server.closeAllConnections === 'function') setTimeout(() => { try { server.closeAllConnections(); } catch (e) {} }, 200);
-  else if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+  // 停止接受新连接后尽快释放旧连接，保护较旧 Node 版本的 server.close 行为。
+  if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
 }
 
 // ============ providers 热加载 ============
@@ -185,18 +258,19 @@ fs.watchFile(configPath, { interval: 1000 }, () => {
   reloadTimer = setTimeout(() => {
     try {
       const fresh = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-      if (!Array.isArray(fresh) || fresh.length === 0) throw new Error('配置为空或格式不对');
+      const err = validateProviders(fresh);
+      if (err) throw new Error(err);
       const next = loadProviders(fresh);
-      for (const k of Object.keys(PROVIDERS)) delete PROVIDERS[k];
-      Object.assign(PROVIDERS, next);
-      providerList.length = 0;
-      providerList.push(...fresh);
-      // 清理已删站的探活/健康状态（防幽灵行）；统计聚合保留（历史事实）
+      const allModels = [...new Set(Object.values(next).flatMap(p => [...p.models, ...Object.keys(p.aliases)]))];
       const names = new Set(fresh.map(p => p.name));
-      for (const n of Object.keys(providerHealth)) if (!names.has(n)) delete providerHealth[n];
-      for (const n of Object.keys(probeState)) if (!names.has(n)) delete probeState[n];
+
+      PROVIDERS = next;
+      providerList = fresh;
+      // 清理已删站的探活/健康/冷却/限速状态（防幽灵行）；统计聚合保留（历史事实）
+      for (const state of [providerHealth, probeState, providerScores, provider5xx, provider429, provider429Cool, probeFailStreak, rpsWindow, rpmWindow]) {
+        for (const n of Object.keys(state)) if (!names.has(n)) delete state[n];
+      }
       for (const n of Object.keys(PROVIDERS)) computeProviderScore(n); // 配置变化后评分全量重算
-      const allModels = [...new Set(Object.values(PROVIDERS).flatMap(p => [...p.models, ...Object.keys(p.aliases)]))];
       broadcast('providers'); broadcast('status'); // 站点增删/启停/kick 等配置变更 → 面板实时刷新
       broadcast('memory'); // changelog 可能新增
       console.log(`\n🔄 配置已热加载: ${fresh.length} 个 provider, ${allModels.length} 个模型\n`);
@@ -300,8 +374,8 @@ function markProvider429(providerName, body) {
     const kind = isRpm ? '分钟配额超限(rpm/tpm)' : isRateLimit ? '请求速率超限(rps)' : '额度用尽或通道繁忙';
     const msg = `站点 ${providerName} 连续限流（429：${kind}），提醒 ${s.notifyCount}/${R429_SUSPEND_AFTER} 次`;
     console.log(`  ⏳ ${msg}`);
-    // 记录响应体摘要：区分 rps/rpm/额度全靠它，不记下来下次只能靠猜
-    if (body) console.log(`     429 body: ${String(body).replace(/\s+/g, ' ').slice(0, 160)}`);
+    // 响应体仅用于本地分类，不落日志，避免上游回显 prompt、key 或其它自由文本。
+    if (body) console.log(`     429 responseBytes=${Buffer.byteLength(String(body), 'utf8')}`);
     sendNotify(msg);
     addChangelog('自动', msg);
     // 全站统一：不看关键词类型，累计到阈值就停用（额度/通道/未知类型都算，避免像魔搭 "too many requests" 这类死在分类上）
@@ -338,6 +412,11 @@ function markSent(name) {
   if (p.rps) (rpsWindow[name] || (rpsWindow[name] = [])).push(now);
   if (p.rpm) (rpmWindow[name] || (rpmWindow[name] = [])).push(now);
 }
+function reserveSendSlot(name) {
+  if (!canSendNow(name)) return false;
+  markSent(name);
+  return true;
+}
 // 供面板显示「当前已用/上限」
 function rpsNowCount(name) {
   const arr = rpsWindow[name];
@@ -363,7 +442,7 @@ function suspendProviderForQuota(name, list) {
     item.disabledBy = 'quota';
     item.quotaSuspendedAt = todayKey();
     if (PROVIDERS[name]) PROVIDERS[name].enabled = false; // 同步内存（不等热加载）
-    const err = writeProviders(list);
+    const err = writeProviders(src); // 写读到的那份（list 参数在 markProvider429 调用时为 undefined）
     if (err) { console.log(`限流停用 ${name} 写入失败: ${err}`); return; }
     computeProviderScore(name);
     addChangelog('自动', `限流提醒达 ${R429_SUSPEND_AFTER} 次，停用 ${name}（今晚 0 点自动恢复）`);
@@ -1054,7 +1133,7 @@ function cachedTokens(usage) {
     return (usage && usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens) || 0;
   } catch (e) { return 0; }
 }
-function recordAttempt(model, provider, ms, code, ok, stream, usage) {
+function recordAttempt(model, provider, ms, code, ok, stream, usage, extra) {
   const b = todayBucket();
   const p = ensureCell(b.byProvider, provider);
   p.reqs++; ok ? p.ok++ : p.fail++; p.ms += ms;
@@ -1062,7 +1141,13 @@ function recordAttempt(model, provider, ms, code, ok, stream, usage) {
   const m = ensureCell(b.byModel, String(model || 'unknown').toLowerCase()); // 小写归一，避免大小写不同拆成两个桶
   m.reqs++; ok ? m.ok++ : m.fail++; m.ms += ms;
   if (usage) { m.tin += usage.prompt_tokens || 0; m.tout += usage.completion_tokens || 0; m.cached += cachedTokens(usage); }
-  reqHistory.push({ t: Date.now(), model, provider, ms: Math.round(ms), code, ok, stream: !!stream });
+  const entry = { t: Date.now(), model, provider, ms: Math.round(ms), code, ok, stream: !!stream };
+  // 输出速度（tps 口径与悬浮窗一致：输出 token ÷ 首 token 之后→结束的时长）+ 输出 token 数
+  if (extra) {
+    if (extra.out != null) entry.out = extra.out;
+    if (extra.tps != null) entry.tps = extra.tps;
+  }
+  reqHistory.push(entry);
   if (reqHistory.length > 200) reqHistory.splice(0, reqHistory.length - 200);
   computeProviderScore(provider); // 评分随请求实时更新
   scheduleStatsSave();
@@ -1164,7 +1249,7 @@ const probeState = {}; // name -> { ok, ms, err, time, busy }
 let probeTimer = null;
 function scheduleProbe() {
   if (probeTimer) { clearInterval(probeTimer); probeTimer = null; }
-  const min = Math.max(1, Number(settings.probeIntervalMin) || 30);
+  const min = isValidProbeInterval(settings.probeIntervalMin) ? Number(settings.probeIntervalMin) : 30;
   probeTimer = setInterval(() => runProbeAll(), min * 60 * 1000);
   probeTimer.unref();
 }
@@ -1184,20 +1269,32 @@ function httpGetJson(url, headers, timeoutMs) {
   });
 }
 // 纯探测：发请求更新探活快照，不做踢出判定
+const probeInFlight = new Set();
 async function probeOnce(name) {
   const p = PROVIDERS[name];
-  if (!p || p.enabled === false) return null; // 已踢出/停用：不再探测
+  if (!p || p.enabled === false || probeInFlight.has(name)) return null;
+  probeInFlight.add(name);
   probeState[name] = { ...(probeState[name] || {}), busy: true };
   const t0 = Date.now();
-  const r = await sniffModels(p.baseUrl, p.key); // 复用路径嗅探，避免 /v1/v1 双拼
-  probeState[name] = {
-    ok: r.ok, ms: Date.now() - t0,
-    err: r.ok ? '' : r.err,
-    time: Date.now(), busy: false,
-  };
-  computeProviderScore(name); // 评分随探活实时更新
-  broadcast('providers'); broadcast('status'); // 面板实时刷新：探活/评分
-  return r;
+  try {
+    const r = await sniffModels(p.baseUrl, p.key); // 复用路径嗅探，避免 /v1/v1 双拼
+    probeState[name] = {
+      ok: r.ok, ms: Date.now() - t0,
+      err: r.ok ? '' : r.err,
+      time: Date.now(), busy: false,
+    };
+    computeProviderScore(name); // 评分随探活实时更新
+    broadcast('providers'); broadcast('status'); // 面板实时刷新：探活/评分
+    return r;
+  } catch (e) {
+    const r = { ok: false, err: e.message || '探活失败' };
+    probeState[name] = { ok: false, ms: Date.now() - t0, err: r.err, time: Date.now(), busy: false };
+    computeProviderScore(name);
+    broadcast('providers'); broadcast('status');
+    return r;
+  } finally {
+    probeInFlight.delete(name);
+  }
 }
 
 // 单站探测入口（手动触发用）：探测 + 正常连败/踢出判定
@@ -1247,19 +1344,26 @@ async function kickProvider(name) {
   } catch (e) { console.log(`踢出 ${name} 出错: ${e.message}`); }
 }
 // 全量探测：并发跑完 → 若 ≥80% 站同时失败（≥3站）判定为本机网络故障，本轮全员不计连败、不踢
+let probeAllRunning = false;
 async function runProbeAll() {
-  const names = Object.keys(PROVIDERS);
-  const results = await Promise.all(names.map(async n => ({ n, r: await probeOnce(n) })));
-  const valid = results.filter(x => x.r);
-  const fails = valid.filter(x => !x.r.ok).length;
-  const netDown = valid.length >= 3 && fails / valid.length >= 0.8;
-  if (netDown) {
-    const msg = `📡 本机网络疑似故障（${valid.length} 个站中 ${fails} 个探活失败），本轮全部不计连败、不自动踢`;
-    console.log(`\n${msg}\n`);
-    sendNotify(msg);
-    addChangelog('自动', msg);
+  if (probeAllRunning) return;
+  probeAllRunning = true;
+  try {
+    const names = Object.keys(PROVIDERS);
+    const results = await Promise.all(names.map(async n => ({ n, r: await probeOnce(n) })));
+    const valid = results.filter(x => x.r);
+    const fails = valid.filter(x => !x.r.ok).length;
+    const netDown = valid.length >= 3 && fails / valid.length >= 0.8;
+    if (netDown) {
+      const msg = `📡 本机网络疑似故障（${valid.length} 个站中 ${fails} 个探活失败），本轮全部不计连败、不自动踢`;
+      console.log(`\n${msg}\n`);
+      sendNotify(msg);
+      addChangelog('自动', msg);
+    }
+    for (const { n, r } of results) if (r) await handleProbeResult(n, r, netDown);
+  } finally {
+    probeAllRunning = false;
   }
-  for (const { n, r } of results) if (r) await handleProbeResult(n, r, netDown);
 }
 
 // ============ 模型列表探测（多路径嗅探，供助手与表单用） ============
@@ -1327,15 +1431,26 @@ function addChangelog(source, detail) {
 function validateProviders(list) {
   if (!Array.isArray(list) || list.length === 0) return '配置必须是非空数组';
   const names = new Set();
+  const reservedNames = new Set(['__proto__', 'prototype', 'constructor', 'tostring', 'valueof', 'hasownproperty', 'isprototypeof', 'propertyisenumerable', 'tolocalestring']);
   for (const p of list) {
-    if (!p || typeof p.name !== 'string' || !p.name.trim()) return '存在缺少 name 的 provider';
+    if (!p || typeof p !== 'object' || Array.isArray(p) || typeof p.name !== 'string' || !p.name.trim()) return '存在缺少 name 的 provider';
+    if (p.name !== p.name.trim() || reservedNames.has(p.name.toLowerCase())) return 'provider 名称无效';
     if (names.has(p.name)) return `provider 名称重复: ${p.name}`;
     names.add(p.name);
-    if (typeof p.baseUrl !== 'string' || !/^https?:\/\//.test(p.baseUrl)) return `${p.name}: baseUrl 必须是 http(s) 地址`;
-    if (typeof p.key !== 'string' || !p.key) return `${p.name}: 缺少 key`;
-    if (!Array.isArray(p.models) || p.models.length === 0) return `${p.name}: models 必须是非空数组`;
-    if (p.aliases && typeof p.aliases !== 'object') return `${p.name}: aliases 必须是对象`;
+    if (typeof p.baseUrl !== 'string') return `${p.name}: baseUrl 必须是 http(s) 地址`;
+    let base;
+    try { base = new URL(p.baseUrl); } catch (e) { return `${p.name}: baseUrl 必须是有效的 http(s) 地址`; }
+    if (!['http:', 'https:'].includes(base.protocol) || !base.hostname || base.username || base.password) return `${p.name}: baseUrl 必须是无凭据的 http(s) 地址`;
+    if (typeof p.key !== 'string' || !p.key.trim()) return `${p.name}: 缺少 key`;
+    if (!Array.isArray(p.models) || p.models.length === 0 || p.models.some(m => typeof m !== 'string' || !m.trim())) return `${p.name}: models 必须是非空字符串数组`;
+    if (p.aliases !== undefined && (!p.aliases || typeof p.aliases !== 'object' || Array.isArray(p.aliases))) return `${p.name}: aliases 必须是对象`;
+    if (p.aliases && Object.entries(p.aliases).some(([alias, model]) => !alias.trim() || typeof model !== 'string' || !model.trim())) return `${p.name}: aliases 必须是非空字符串映射`;
     if (p.api !== undefined && !['chat', 'responses'].includes(p.api)) return `${p.name}: api 只能是 "chat" 或 "responses"`;
+    if (p.enabled !== undefined && typeof p.enabled !== 'boolean') return `${p.name}: enabled 必须是布尔值`;
+    if (p.passthroughExtras !== undefined && typeof p.passthroughExtras !== 'boolean') return `${p.name}: passthroughExtras 必须是布尔值`;
+    for (const limit of ['rps', 'rpm']) {
+      if (p[limit] !== undefined && (!Number.isInteger(Number(p[limit])) || Number(p[limit]) < 0)) return `${p.name}: ${limit} 必须是非负整数`;
+    }
   }
   return null;
 }
@@ -1652,13 +1767,37 @@ function readBody(req) {
     req.on('error', reject);
   });
 }
+function isLoopbackAddress(address) {
+  let ip = String(address || '').toLowerCase();
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  if (ip === '::1') return true;
+  const m = ip.match(/^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  return !!m && m.slice(1).every(n => Number(n) <= 255);
+}
+function isLoopbackRequest(req) {
+  if (!isLoopbackAddress(req.socket && req.socket.remoteAddress)) return false;
+  try {
+    const host = new URL(`http://${String(req.headers.host || '')}`);
+    const hostname = host.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const port = host.port || '80';
+    return !host.username && !host.password && host.pathname === '/'
+      && ['127.0.0.1', 'localhost', '::1'].includes(hostname)
+      && port === String(MY_PORT);
+  } catch (e) { return false; }
+}
 function adminAllowed(req) {
-  const host = String(req.headers.host || '').toLowerCase();
-  const okHost = [`127.0.0.1:${MY_PORT}`, `localhost:${MY_PORT}`];
-  if (!okHost.includes(host)) return false;
-  const org = req.headers.origin || req.headers.referer || '';
-  if (org && !new RegExp(`^https?://(127\\.0\\.0\\.1|localhost)(:\\d+)?`).test(org)) return false;
-  return true;
+  if (!isLoopbackRequest(req)) return false;
+  const source = req.headers.origin || req.headers.referer;
+  if (!source) return true;
+  try {
+    const url = new URL(source);
+    const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const port = url.port || (url.protocol === 'http:' ? '80' : '443');
+    return !url.username && !url.password
+      && ['127.0.0.1', 'localhost', '::1'].includes(hostname)
+      && port === String(MY_PORT)
+      && url.protocol === 'http:';
+  } catch (e) { return false; }
 }
 const PUBLIC_DIR = path.join(APP_DIR, 'public');
 const MIME = {
@@ -1876,7 +2015,7 @@ async function handleAdmin(req, res, reqUrl) {
       providers,
       runState: readRunState(),
       baseUrl: `${accessBaseUrl()}/v1`,
-      bindLan: settings.bindLan === true,
+      bindLan: currentHost === '0.0.0.0',
       lanIP: currentHost === '0.0.0.0' ? (lanIPv4() || '') : '',
       apiKeyMasked: maskKey(settings.apiKey),
       cacheHitRate: tinSum > 0 ? Math.round(cachedSum / tinSum * 100) : null,
@@ -1894,13 +2033,36 @@ async function handleAdmin(req, res, reqUrl) {
     const body = await readBody(req);
     let parsed;
     try { parsed = JSON.parse(body); } catch { return sendJSON(res, 400, { error: 'Invalid JSON' }); }
+    if (!parsed || !Array.isArray(parsed.list)) return sendJSON(res, 400, { error: 'list 必须是数组' });
     if (parsed.mtime && parsed.mtime < configMtime()) {
       return sendJSON(res, 409, { error: '配置已被其他页面修改，请刷新后重试' });
     }
     const oldByName = {};
     for (const op of providerList) oldByName[op.name] = op;
-    const list = (parsed.list || []).map(np => {
-      const old = oldByName[np.name];
+    const renames = Array.isArray(parsed.renames) ? parsed.renames : [];
+    const renamedFromByTo = new Map();
+    const renameSources = new Set();
+    const renameTargets = new Set();
+    for (const rename of renames) {
+      if (!rename || typeof rename.from !== 'string' || typeof rename.to !== 'string' || !rename.from.trim() || !rename.to.trim()) {
+        return sendJSON(res, 400, { error: '重命名需要 from 和 to' });
+      }
+      if (rename.from === rename.to || !oldByName[rename.from] || renameSources.has(rename.from) || renameTargets.has(rename.to)) {
+        return sendJSON(res, 400, { error: `无效或重复的重命名: ${rename.from} → ${rename.to}` });
+      }
+      if (oldByName[rename.to] && !renameSources.has(rename.to)) {
+        return sendJSON(res, 409, { error: `目标站名称已存在: ${rename.to}` });
+      }
+      if (!parsed.list.some(item => item && item.name === rename.to) || parsed.list.some(item => item && item.name === rename.from)) {
+        return sendJSON(res, 400, { error: `重命名后的列表不一致: ${rename.from} → ${rename.to}` });
+      }
+      renameSources.add(rename.from);
+      renameTargets.add(rename.to);
+      renamedFromByTo.set(rename.to, rename.from);
+    }
+    const list = parsed.list.map(np => {
+      const oldName = renamedFromByTo.get(np.name) || np.name;
+      const old = oldByName[oldName];
       const merged = { ...old, ...np };   // 未知字段保留
       if (!np.key || String(np.key).includes('***')) merged.key = old ? old.key : '';
       // 手动启停标记：手动停用=manual（一键清理不删）；手动启用清除标记（恢复参与自动判定）
@@ -1908,8 +2070,32 @@ async function handleAdmin(req, res, reqUrl) {
       if (old && old.enabled === false && np.enabled === true) delete merged.disabledBy;
       return merged;
     });
-    const err = writeProviders(list);
-    if (err) return sendJSON(res, 400, { error: err });
+    let oldSettingsText = null;
+    if (renames.length) {
+      try {
+        oldSettingsText = fs.readFileSync(settingsPath, 'utf-8');
+        const updatedSettings = JSON.parse(oldSettingsText);
+        if (Array.isArray(updatedSettings.priority)) {
+          const priority = updatedSettings.priority.map(name => name);
+          for (const rename of renames) {
+            for (let i = 0; i < priority.length; i++) if (priority[i] === rename.from) priority[i] = rename.to;
+          }
+          updatedSettings.priority = [...new Set(priority)];
+        }
+        atomicWrite(settingsPath, JSON.stringify(updatedSettings, null, 2));
+      } catch (e) {
+        return sendJSON(res, 500, { error: `优先级更新失败，provider 未改动: ${e.message}` });
+      }
+    }
+    let err;
+    try { err = writeProviders(list); }
+    catch (e) { err = e.message; }
+    if (err) {
+      if (oldSettingsText !== null) {
+        try { atomicWrite(settingsPath, oldSettingsText); } catch (restoreError) { console.log(`⚠️ 恢复 priority 失败: ${restoreError.message}`); }
+      }
+      return sendJSON(res, 400, { error: err });
+    }
     addChangelog('手动', '保存 provider 配置');
     sendJSON(res, 200, { ok: true });
     return;
@@ -1926,6 +2112,8 @@ async function handleAdmin(req, res, reqUrl) {
     const body = await readBody(req);
     let fresh;
     try { fresh = JSON.parse(body); } catch { return sendJSON(res, 400, { error: 'Invalid JSON' }); }
+    const settingsError = validateSettings(fresh);
+    if (settingsError) return sendJSON(res, 400, { error: settingsError });
     const old = JSON.parse(JSON.stringify(settings));
     // key 类字段：空或含 *** → 保留旧值
     if (!fresh.apiKey || String(fresh.apiKey).includes('***')) fresh.apiKey = old.apiKey;
@@ -2154,6 +2342,11 @@ server = http.createServer((req, res) => {
   }
 
   // ---- 静态管理页 ----
+  if (method === 'GET' && (reqPath === '/' || reqPath === '/index.html' || reqPath === '/app.js' || reqPath === '/style.css') && !isLoopbackRequest(req)) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
   if (method === 'GET' && (reqPath === '/' || reqPath === '/index.html')) { serveStatic(res, 'index.html'); return; }
   if (method === 'GET' && (reqPath === '/app.js' || reqPath === '/style.css')) { serveStatic(res, reqPath.slice(1)); return; }
 
@@ -2205,9 +2398,32 @@ server = http.createServer((req, res) => {
       ? 'anthropic' : reqPath === '/v1/responses' ? 'responses' : 'chat';
     const upstreamPath = clientProtocol === 'anthropic' ? '/v1/chat/completions' : reqPath;
 
-    let body = '';
-  req.on('data', chunk => { body += chunk; });
+    let bodyBytes = 0;
+  const bodyChunks = [];
+  let bodyTooLarge = false;
+  const rejectLargeBody = () => {
+    if (bodyTooLarge) return;
+    bodyTooLarge = true;
+    bodyChunks.length = 0;
+    res.setHeader('Connection', 'close');
+    sendClientError(res, clientProtocol, 413, `Request body exceeds ${MAX_CLIENT_BODY_BYTES} bytes`, 'request_too_large');
+    res.once('finish', () => { if (!req.destroyed) req.destroy(); });
+  };
+  const declaredLength = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_CLIENT_BODY_BYTES) {
+    rejectLargeBody();
+    req.resume();
+    return;
+  }
+  req.on('data', chunk => {
+    if (bodyTooLarge) return;
+    bodyBytes += chunk.length;
+    if (bodyBytes > MAX_CLIENT_BODY_BYTES) { rejectLargeBody(); return; }
+    bodyChunks.push(chunk);
+  });
   req.on('end', async () => {
+    if (bodyTooLarge) return;
+    const body = Buffer.concat(bodyChunks).toString('utf8');
     try {
     let parsed;
     try {
@@ -2226,8 +2442,7 @@ server = http.createServer((req, res) => {
         return;
       }
     }
-    // 诊断：记录客户端真实发来的字段。排查「直连上游正常、经代理就失败」的请求改写问题
-    // （sanitizeBody 是白名单式重写，游戏多发的字段会被静默丢弃，必须能看见丢了什么）
+    // 诊断只记录结构与长度，不记录 prompt、消息内容、字段名或其它自由文本。
     {
       const chatKeep = new Set(['model', 'messages', 'system', 'stream', 'stream_options', 'temperature', 'top_p',
         'stop', 'presence_penalty', 'frequency_penalty', 'max_tokens', 'max_completion_tokens', 'tools', 'tool_choice',
@@ -2238,22 +2453,18 @@ server = http.createServer((req, res) => {
       const anthropicKeep = new Set(['model', 'messages', 'system', 'stream', 'max_tokens', 'temperature', 'top_p',
         'stop_sequences', 'tools', 'tool_choice', 'metadata', 'thinking']);
       const keep = clientProtocol === 'responses' ? responsesKeep : clientProtocol === 'anthropic' ? anthropicKeep : chatKeep;
-      const scalars = Object.keys(parsed)
-        .filter(k => k !== 'messages' && k !== 'tools' && k !== 'system')
-        .map(k => `${k}=${typeof parsed[k] === 'object' ? JSON.stringify(parsed[k]).slice(0, 80) : String(parsed[k]).slice(0, 40)}`);
-      const dropped = Object.keys(parsed).filter(k => !keep.has(k));
-      const msgInfo = Array.isArray(parsed.messages)
-        ? `${parsed.messages.length}条/${parsed.messages.reduce((n, m) => n + (typeof m.content === 'string' ? m.content.length : JSON.stringify(m.content || '').length), 0)}字符`
-        : '无messages';
-      console.log(`  📥 客户端 ${body.length}B ${msgInfo} system=${parsed.system === undefined ? '无' : Array.isArray(parsed.system) ? '数组' : typeof parsed.system} | ${scalars.join(' ')}${dropped.length ? ` | ⚠️被丢弃字段: ${dropped.join(',')}` : ''}`);
-      // 消息构成画像：多轮函数调用出问题时，靠这几个数判断是不是上下文被改写坏了
-      const mlist = Array.isArray(parsed.messages) ? parsed.messages : [];
+      const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+      const textLength = value => typeof value === 'string' ? value.length : value == null ? 0 : JSON.stringify(value).length;
+      const contentChars = messages.reduce((n, m) => n + textLength(m && m.content), 0);
+      const inputChars = textLength(parsed.input);
       const roles = {};
-      for (const m of mlist) roles[m && m.role] = (roles[m && m.role] || 0) + 1;
-      const nullContent = mlist.filter(m => m && (m.content === null || m.content === undefined)).length;
-      const withTools = mlist.filter(m => m && Array.isArray(m.tool_calls) && m.tool_calls.length).length;
-      const withReasoning = mlist.filter(m => m && m.reasoning_content).length;
-      console.log(`  🧩 结构 ${Object.entries(roles).map(([r, n]) => `${r}:${n}`).join(' ')} | content为null:${nullContent} 带tool_calls:${withTools} 带reasoning:${withReasoning}`);
+      for (const m of messages) {
+        const role = ['system', 'developer', 'user', 'assistant', 'tool'].includes(m && m.role) ? m.role : 'other';
+        roles[role] = (roles[role] || 0) + 1;
+      }
+      const droppedCount = Object.keys(parsed).filter(k => !keep.has(k)).length;
+      console.log(`  📥 客户端 ${bodyBytes}B fields=${Object.keys(parsed).length} modelChars=${textLength(parsed.model)} inputChars=${inputChars} messages=${messages.length}/${contentChars}chars system=${parsed.system === undefined ? 'none' : Array.isArray(parsed.system) ? 'array' : typeof parsed.system} dropped=${droppedCount}`);
+      console.log(`  🧩 结构 ${JSON.stringify(roles)} nullContent=${messages.filter(m => m && (m.content === null || m.content === undefined)).length} toolCalls=${messages.filter(m => m && Array.isArray(m.tool_calls) && m.tool_calls.length).length} reasoning=${messages.filter(m => m && m.reasoning_content).length}`);
     }
     const clientId = ++clientSeq;
     const candidates = sortCandidates(findProviders(modelName)).filter(c => isProviderHealthy(c.provider));
@@ -2317,8 +2528,13 @@ server = http.createServer((req, res) => {
       const aliasNote = cand.realModel !== modelName ? ` (${modelName} → ${cand.realModel})` : '';
       console.log(`  → ${cand.provider} ${opts.hostname}${opts.path}${aliasNote} [${isResponses ? 'responses/stream' : clientStream ? 'stream' : 'non-stream'} ${Buffer.byteLength(targetBody)}B${cand.config.passthroughExtras ? ' 透传' : ''}${parsed.max_completion_tokens !== undefined ? ` mt=${parsed.max_completion_tokens}` : ''}]`);
 
+      if (!reserveSendSlot(cand.provider)) {
+        const cfg = PROVIDERS[cand.provider] || {};
+        const limit = cfg.rpm ? `${cfg.rpm}/分` : `${cfg.rps}/秒`;
+        lastError = { statusCode: 429, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: { message: `${cand.provider} 已达限速上限 ${limit}`, type: 'rate_limit_exceeded' } }) };
+        continue;
+      }
       const t0 = Date.now();
-      markSent(cand.provider); // 计入该站本秒 RPS 窗口（配合 canSendNow 节流）
       let result;
       try {
         result = await sendRequest(opts, targetBody);
@@ -2332,9 +2548,7 @@ server = http.createServer((req, res) => {
       }
 
   if (result.stream) {
-    markProviderSuccess(cand.provider);
-    markModelSuccess(modelName);
-    console.log(`  ✅ ${cand.provider} [stream] model=${modelName}`);
+    console.log(`  ✅ ${cand.provider} [stream headers] model=${modelName}`);
       // 例外：非流式客户端 → 强制流式 Responses 上游：先聚合，最终按客户端协议一次性返回。
       const willAggregate = isResponses && clientStream === false;
       if (!willAggregate) {
@@ -2395,17 +2609,47 @@ server = http.createServer((req, res) => {
       const u = parseUsageObjectFromTail();
       if (u) recordStreamTokens(cand.provider, modelName, u);
     }
+    // 输出速度：输出 token ÷ (首 token → 结束)，口径与 turn-stats/悬浮窗一致
+    function streamSpeed(endAt) {
+      let tout = 0;
+      if (isResponses) {
+        const u = parseResponsesUsageFromTail(responsesTail);
+        tout = (u && u.completion_tokens) || 0;
+      } else {
+        try { const u = parseUsageObjectFromTail(); if (u) tout = u.completion_tokens || 0; } catch (e) {}
+      }
+      let first = streamInfo.firstTokenAt;
+      if (!first && streamInfo.chunks >= 1) first = streamInfo.lastChunkAt; // 只有一个 chunk
+      const tps = tout > 0 && first ? tout / Math.max(0.001, (endAt - first) / 1000) : null;
+      return { tout, first, tps: tps != null ? Math.round(tps * 10) / 10 : null };
+    }
     // 流式结束状态会由 Responses terminal event 或 Chat 的 finish_reason/[DONE] 设置
-    let terminalState = 'pending';
+      let terminalState = 'pending';
     let terminalError = '';
     let streamRecorded = false;
+    let terminalExplicit = false;
+    let clientDisconnected = false;
     const recordStream = () => {
       if (streamRecorded) return;
       streamRecorded = true;
       try { parseUsageFromTail(); } catch (e) {}
       if (terminalState === 'pending') terminalState = 'incomplete';
+      // 客户端主动取消：既不惩罚上游健康，也不记成一次失败的代理请求；只落一条中性统计
+      if (clientDisconnected) {
+        recordAttempt(modelName, cand.provider, Date.now() - t0, 499, false, clientStream, null);
+        return;
+      }
+      if (terminalState === 'failed' || (terminalState === 'incomplete' && !terminalExplicit)) {
+        markProviderFailed(cand.provider);
+        markProvider5xx(cand.provider);
+      } else if (terminalState === 'completed') {
+        markProviderSuccess(cand.provider);
+        markModelSuccess(modelName);
+      }
       const succeeded = terminalState === 'completed';
-      recordAttempt(modelName, cand.provider, Date.now() - t0, succeeded ? 200 : 502, succeeded, clientStream, null);
+
+      const sp = streamSpeed(Date.now());
+      recordAttempt(modelName, cand.provider, Date.now() - t0, succeeded ? 200 : 502, succeeded, clientStream, null, { out: sp.tout || null, tps: sp.tps });
       recordClientResult(succeeded);
       if (!isResponses && clientProtocol === 'chat') {
         const frs = usageTail.match(/"finish_reason"\s*:\s*"([^"]+)"/g) || [];
@@ -2615,18 +2859,21 @@ server = http.createServer((req, res) => {
           else if (!rec.args && ev.item.arguments) { rec.args = ev.item.arguments; toolCallDelta(rec, ev.item.arguments, false); }
         } else if (type === 'response.completed') {
           terminalState = 'completed';
+          terminalExplicit = true;
           responsesFinal = ev.response || responsesFinal;
           const u = ev.response && ev.response.usage;
           if (u) anthropicUsage = responsesUsageToAnthropic({ prompt_tokens: u.input_tokens, completion_tokens: u.output_tokens });
           finalizeResponsesStream();
         } else if (type === 'response.incomplete') {
           terminalState = 'incomplete';
+          terminalExplicit = true;
           responsesFinal = ev.response || responsesFinal;
           const u = ev.response && ev.response.usage;
           if (u) anthropicUsage = responsesUsageToAnthropic({ prompt_tokens: u.input_tokens, completion_tokens: u.output_tokens });
           finalizeResponsesStream();
         } else if (type === 'response.failed' || type === 'error') {
           terminalState = 'failed';
+          terminalExplicit = true;
           responsesFinal = ev.response || responsesFinal;
           terminalError = (ev.response && ev.response.error && ev.response.error.message) || (ev.error && ev.error.message) || ev.message || '上游返回错误';
           finalizeResponsesStream();
@@ -2638,7 +2885,9 @@ server = http.createServer((req, res) => {
     const transformChatToAnthropic = () => {
       const parser = createSseParser(({ data }) => {
         if (data === '[DONE]') {
+          terminalExplicit = true;
           if (terminalState === 'pending') terminalState = 'completed';
+          terminalExplicit = true;
           finishAnthropic(anthropicStopReason, anthropicUsage);
           return;
         }
@@ -2646,6 +2895,7 @@ server = http.createServer((req, res) => {
         try { ev = JSON.parse(data); } catch (e) { return; }
         if (ev.error) {
           terminalState = 'failed';
+          terminalExplicit = true;
           terminalError = ev.error.message || '上游 Chat 流失败';
           anthropicEvent('error', anthropicError(502, terminalError));
           if (!res.writableEnded) res.end();
@@ -2674,6 +2924,7 @@ server = http.createServer((req, res) => {
         }
         if (choice.finish_reason) {
           terminalState = choice.finish_reason === 'length' ? 'incomplete' : 'completed';
+          terminalExplicit = true;
           anthropicStopReason = choice.finish_reason === 'tool_calls' ? 'tool_use' : choice.finish_reason === 'length' ? 'max_tokens' : 'end_turn';
         }
       }, StringDecoder);
@@ -2689,15 +2940,18 @@ server = http.createServer((req, res) => {
     };
     const monitorRawStream = () => {
       const parser = createSseParser(({ event, data }) => {
-        if (data === '[DONE]') { terminalState = 'completed'; return; }
+        if (data === '[DONE]') { terminalState = 'completed'; terminalExplicit = true; return; }
         let ev;
         try { ev = JSON.parse(data); } catch (e) { return; }
         const type = ev.type || event;
-        if (type === 'response.completed') { terminalState = 'completed'; responsesFinal = ev.response || responsesFinal; }
-        else if (type === 'response.incomplete') { terminalState = 'incomplete'; responsesFinal = ev.response || responsesFinal; }
-        else if (type === 'response.failed' || type === 'error') { terminalState = 'failed'; responsesFinal = ev.response || responsesFinal; terminalError = (ev.response && ev.response.error && ev.response.error.message) || ev.message || '上游流失败'; }
+        if (type === 'response.completed') { terminalState = 'completed'; terminalExplicit = true; responsesFinal = ev.response || responsesFinal; }
+        else if (type === 'response.incomplete') { terminalState = 'incomplete'; terminalExplicit = true; responsesFinal = ev.response || responsesFinal; }
+        else if (type === 'response.failed' || type === 'error') { terminalState = 'failed'; terminalExplicit = true; responsesFinal = ev.response || responsesFinal; terminalError = (ev.response && ev.response.error && ev.response.error.message) || ev.message || '上游流失败'; }
         const choice = ev.choices && ev.choices[0];
-        if (choice && choice.finish_reason) terminalState = choice.finish_reason === 'length' ? 'incomplete' : 'completed';
+        if (choice && choice.finish_reason) {
+          terminalState = choice.finish_reason === 'length' ? 'incomplete' : 'completed';
+          terminalExplicit = true;
+        }
       }, StringDecoder);
       stream.on('data', chunk => parser.push(chunk));
       stream.on('end', () => parser.end());
@@ -2747,28 +3001,20 @@ server = http.createServer((req, res) => {
     });
     // 客户端断开 → 销毁上游连接（修复连接泄漏挤爆连接池的问题）
     res.on('close', () => {
+      if (!res.writableEnded) clientDisconnected = true;
       if (!stream.destroyed) stream.destroy();
       if (isResponses) finalizeResponsesStream();
     });
     // 单轮性能落账：只记这一次交互的实际那一跳（失败换站的那几跳不记）
     res.on('close', () => {
       const endAt = Date.now();
-      let tout = 0;
-      if (isResponses) {
-        const u = parseResponsesUsageFromTail(responsesTail);
-        tout = (u && u.completion_tokens) || 0;
-      } else {
-        try { const u = parseUsageObjectFromTail(); if (u) tout = u.completion_tokens || 0; } catch (e) {}
-      }
-      let first = streamInfo.firstTokenAt;
-      if (!first && streamInfo.chunks >= 1) first = streamInfo.lastChunkAt; // 只有一个 chunk
-      const tps = tout > 0 && first ? tout / Math.max(0.001, (endAt - first) / 1000) : null;
+      const sp = streamSpeed(endAt);
       recordTurn({
         t: endAt, model: modelName, provider: cand.provider, stream: true,
         ms: endAt - t0,
-        ttft: first ? first - t0 : null,
-        tps: tps != null ? Math.round(tps * 10) / 10 : null,
-        out: tout || null,
+        ttft: sp.first ? sp.first - t0 : null,
+        tps: sp.tps,
+        out: sp.tout || null,
       });
     });
     return;
@@ -2778,7 +3024,15 @@ server = http.createServer((req, res) => {
       if (result.statusCode >= 200 && result.statusCode < 300) {
         try { usage = (JSON.parse(result.body).usage) || null; } catch (e) {}
       }
-      recordAttempt(modelName, cand.provider, Date.now() - t0, result.statusCode, result.statusCode >= 200 && result.statusCode < 300 && isValidCompletion(result.body), false, usage);
+      {
+        const attemptMs = Date.now() - t0;
+        const attemptOut = (usage && usage.completion_tokens) || 0;
+        recordAttempt(modelName, cand.provider, attemptMs, result.statusCode, result.statusCode >= 200 && result.statusCode < 300 && isValidCompletion(result.body), false, usage, {
+          // 非流式没有独立的首 token 时刻，TPS = 输出 token ÷ 总用时（与 turn-stats 口径一致）
+          out: attemptOut || null,
+          tps: attemptOut > 0 && attemptMs > 0 ? Math.round(attemptOut / (attemptMs / 1000) * 10) / 10 : null,
+        });
+      }
 
       if (result.statusCode >= 200 && result.statusCode < 300) {
         if (!isValidCompletion(result.body)) {

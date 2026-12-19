@@ -39,7 +39,9 @@
 4. **排序**（`sortCandidates`）：
    - 智能路由开（`settings.smartRouting`）：按 `providerScores` 实时评分降序，同分按 settings.priority 固定顺序。
    - 智能路由关：纯固定优先级。
-5. **逐站尝试**：清洗请求体（`sanitizeBody`）→ 发请求 → 按结果走 §4 的判定。全败时返回最后一次的错误。
+5. **逐站尝试**：清洗请求体（`sanitizeBody`）→ 发请求 → 按结果走 §4 的判定。每次实际上游发送前原子预占 RPS/RPM 窗口，failover 下一跳也重新预占；全败时返回最后一次的错误。
+6. **请求上限**：所有 `/v1/*` 请求体按实际字节数限制为 20 MiB，包含无 `Content-Length` 的 chunked 请求；超限直接结束请求体接收并返回协议兼容的 413。诊断日志只输出结构与长度，不输出自由文本内容。
+7. **流式状态**：计数按 SSE 终态记账；成功的 completed 记成功，明确 failed 或异常断流记失败；显式 `incomplete` 可交付但不计成功/失败，客户端主动断开不更新 provider 健康、评分或成功率统计。
 
 ## 3. 站点评分（智能路由核心）
 
@@ -114,24 +116,26 @@
 ```
 开机 → Startup\路由代理自启.vbs → start-hidden.vbs
        (node 查找: 项目内嵌→%USERPROFILE%\nodejs→Program Files→PATH)
-     → supervisor.js
-        ├─ spawn router.js（崩溃重启: 退避1s/5s/15s/60s；连续5次启动失败停机等手动）
+       → supervisor.js
+        ├─ spawn 项目目录下的 router.js（绝对脚本路径；运行中或已有实例时拒绝重复启动）
+        ├─ 崩溃重启前登记退避 timer；手动重启/退出会取消待执行 timer
+        ├─ 崩溃重启: 退避1s/5s/15s/60s；连续5次启动失败停机等手动
         ├─ 每30s 健康检查 GET /v1/models（连续4次失败→僵死强杀重启）
         ├─ 每5s 写心跳文件（router/托盘心跳超时自杀，防僵尸占端口）
         └─ tray.ps1 托盘（通知气泡/打开面板/重启/退出；被杀自动重拉）
 ```
 
-平滑重启 = 杀 supervisor 树 → wscript 重拉（等价重新部署）；`平滑重启.bat` 为手动入口。
+平滑重启/切换/回滚脚本按当前项目目录中的 supervisor.js、router.js 完整路径筛选进程。切换验收读取当前 settings.json 的 apiKey；回滚只接受项目同级 `router-proxy-backup-20260816/router.js`，并在恢复后通过 `/v1/models` 健康检查才报告成功。`start-hidden.vbs` 的用户级 Node.js 查找路径使用 `%USERPROFILE%`。
 
+发布包由 `make-release.ps1` 白名单构建：先检查依赖和发布文件中的凭证，再只清理 `dist/one-relay`；失败时保留已有发布目录。
 ## 9. 安全模型
 
 | 面 | 措施 |
 |---|---|
-| 监听 | 默认仅 `127.0.0.1`；`settings.bindLan` 开关切 `0.0.0.0`（运行时 server.close+listen 串行热切换，含并发竞态防护与 listen error 兜底） |
-| 管理 API | `adminAllowed`：Host 必须 127.0.0.1/localhost + Origin/Referer 校验（防 DNS rebinding / 跨站）——**局域网开启后管理面板仍仅本机可达** |
-| key 存储 | providers.json / settings.json 均 gitignore；git 历史从未含 key；API 响应一律 `maskKey`（首3+***+尾4） |
+| 单实例与看护 | supervisor 仅当 `/v1/models` 返回 HTTP 200 且 JSON 为 `{object:"list", data:[...]}` 时重置健康计数；响应体上限 1 MiB，过期探测绑定原子进程引用；取消重启 timer 并防止同时存在两个 router 子进程 |
+| 管理 API / 静态页 | 要求 TCP 来源为 IPv4/IPv6 loopback（含 IPv4-mapped），Host 必须为 `127.0.0.1`/`localhost`/`::1` 且端口匹配；Origin/Referer 若存在必须是无 userinfo 的 HTTP loopback 同端口。LAN 开启后只放行 `/v1/*`，管理页面与 `/admin/*` 仍拒绝非 loopback 来源 |
+| Key 与日志 | 凭据只存于 gitignore 配置；API 响应一律 `maskKey`，日志只记录请求结构/长度与 429 响应字节数，不记录提示词或上游错误正文 |
 | 助手对话 | key 占位符保护，真实 key 不出境 |
-| 日志 | 永不输出 key 明文（代码规范） |
 
 ## 10. 数据文件
 
@@ -146,7 +150,7 @@
 
 ## 11. 测试与发布
 
-- `node tests/run-tests.js`：76 项断言。策略是从源码提取纯函数 + mock 注入（router.js 是常驻服务不能 require），被测函数改名/删除会直接报 not found 防漂移。
-- `.git/hooks/pre-commit`：三文件语法检查 + 跑测试，不通过阻止提交。
-- GitHub 同步：`push` 域被墙，走 Git Data API 原子提交（`node sync-github.cjs "msg"`，本地工具不入库）。
-- 发布包：`make-release.bat`（白名单复制，绝不带 key 与个人数据）。
+- `node tests/run-tests.js`：单元/配置断言与临时目录 mock HTTP 集成测试（运行时输出精确计数；不读取 `.gitignore` 排除的本机 providers/settings 配置）。
+- `.git/hooks/pre-commit`：三文件语法检查 + 完整测试，不通过阻止提交。
+- GitHub 同步：`sync-github.cjs` 是本地忽略工具，不入库；使用 `__dirname` 定位项目、从 PATH/用户级目录查找 `gh`，同步前拒绝敏感路径、符号链接和疑似真实凭证（允许明确占位符）；运行本工具会访问 GitHub，日常测试禁止调用。
+- 发布包：`make-release.ps1` 白名单构建，支持传入项目外临时 `OutputDirectory` 做验证；发布目标先通过依赖和凭证预检后才允许清理。

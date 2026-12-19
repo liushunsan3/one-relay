@@ -63,24 +63,53 @@ function toast(msg, type = '') {
   $('#toasts').appendChild(t);
   setTimeout(() => t.remove(), 3500);
 }
+let modalGeneration = 0;
+let modalCancel = null;
+function isCurrentModal(generation) {
+  return generation === modalGeneration;
+}
 function openModal(html) {
+  const cancel = modalCancel;
+  modalCancel = null;
+  if (cancel) cancel();
+  const generation = ++modalGeneration;
   $('#modalBody').innerHTML = html;
   $('#modalRoot').classList.remove('hidden');
+  return generation;
 }
-function closeModal() { $('#modalRoot').classList.add('hidden'); }
+function closeModal() {
+  modalGeneration++;
+  const cancel = modalCancel;
+  modalCancel = null;
+  $('#modalRoot').classList.add('hidden');
+  if (cancel) cancel();
+}
 $('#modalRoot').addEventListener('click', (e) => { if (e.target === e.currentTarget) closeModal(); });
 
 function confirmDlg(title, text, danger = false) {
   return new Promise((resolve) => {
-    openModal(`
+    const generation = openModal(`
       <h3>${escapeHtml(title)}</h3>
       <p>${escapeHtml(text)}</p>
       <div class="m-actions">
         <button class="btn" id="cfNo">取消</button>
         <button class="btn ${danger ? 'danger' : 'primary'}" id="cfYes">确定</button>
       </div>`);
-    $('#cfNo').onclick = () => { closeModal(); resolve(false); };
-    $('#cfYes').onclick = () => { closeModal(); resolve(true); };
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (modalCancel === cancel) modalCancel = null;
+      if (isCurrentModal(generation)) {
+        modalGeneration++;
+        $('#modalRoot').classList.add('hidden');
+      }
+      resolve(value);
+    };
+    const cancel = () => finish(false);
+    modalCancel = cancel;
+    $('#cfNo').onclick = () => finish(false);
+    $('#cfYes').onclick = () => finish(true);
   });
 }
 
@@ -146,28 +175,28 @@ function renderStatus(s) {
   $('#statusCard').innerHTML = `
     <h3>⚙️ 服务状态</h3>
     <div class="kv">
-      <span class="k">监听端口</span><span class="mono">${s.port}</span>
-      <span class="k">运行时长</span><span>${fmtDur(s.uptime)}</span>
-      <span class="k">崩溃自动重启</span><span>${rs.restarts ?? 0} 次</span>
-      <span class="k">僵死强制重启</span><span>${rs.zombieRestarts ?? 0} 次</span>
+      <span class="k">监听端口</span><span class="mono">${escapeHtml(s.port)}</span>
+      <span class="k">运行时长</span><span>${escapeHtml(fmtDur(s.uptime))}</span>
+      <span class="k">崩溃自动重启</span><span>${escapeHtml(rs.restarts ?? 0)} 次</span>
+      <span class="k">僵死强制重启</span><span>${escapeHtml(rs.zombieRestarts ?? 0)} 次</span>
       ${rs.stopped ? '<span class="k" style="color:var(--bad)">自动重启</span><span style="color:var(--bad)">已停止（配置错误），请从托盘「重启服务」恢复</span>' : ''}
-      <span class="k">探活间隔</span><span>${s.probeIntervalMin} 分钟</span>
-      <span class="k">Provider</span><span>${s.providers.length} 个站 / ${s.models.length} 个模型</span>
-      <span class="k">缓存命中(今日)</span><span title="命中 token / 输入 token；上游是否返回缓存字段因站而异">${s.cacheHitRate == null ? '—' : s.cacheHitRate + '%'}</span>
-      ${s.kickedCount > 0 ? `<span class="k" style="color:var(--bad)">已踢出</span><span style="color:var(--bad)">${s.kickedCount} 个废站（Provider 页可清理/恢复）</span>` : ''}
+      <span class="k">探活间隔</span><span>${escapeHtml(s.probeIntervalMin)} 分钟</span>
+      <span class="k">Provider</span><span>${escapeHtml(s.providers.length)} 个站 / ${escapeHtml(s.models.length)} 个模型</span>
+      <span class="k">缓存命中(今日)</span><span title="命中 token / 输入 token；上游是否返回缓存字段因站而异">${s.cacheHitRate == null ? '—' : escapeHtml(s.cacheHitRate + '%')}</span>
+      ${s.kickedCount > 0 ? `<span class="k" style="color:var(--bad)">已踢出</span><span style="color:var(--bad)">${escapeHtml(s.kickedCount)} 个废站（Provider 页可清理/恢复）</span>` : ''}
     </div>`;
 
   $('#accessCard').innerHTML = `
     <h3>🔌 接入信息（客户端填这些）</h3>
     <div class="kv">
       <span class="k">Base URL</span>
-      <span class="mono"><button class="btn sm ghost copy-btn" data-copy="${s.baseUrl}">复制</button>${s.baseUrl}</span>
+      <span class="mono"><button class="btn sm ghost copy-btn" data-copy="${escapeHtml(s.baseUrl)}">复制</button>${escapeHtml(s.baseUrl)}</span>
       <span class="k">API Key</span>
-      <span class="mono"><button class="btn sm ghost copy-btn" data-copy="__ASKKEY__">显示</button>${s.apiKeyMasked} <button class="btn sm" data-action="changeKey">🔑 修改密码</button></span>
+      <span class="mono"><button class="btn sm ghost copy-btn" data-copy="__ASKKEY__">显示</button>${escapeHtml(s.apiKeyMasked)} <button class="btn sm" data-action="changeKey">🔑 修改密码</button></span>
       <span class="k">局域网访问</span>
       <span>${s.bindLan ? '✅ 已开启（同 WiFi 可用）' : '🔒 仅本机'} <button class="btn sm ${s.bindLan ? '' : 'primary'}" data-action="toggleLan">${s.bindLan ? '关闭' : '开启局域网'}</button></span>
     </div>
-    ${s.bindLan && s.lanIP ? `<p class="hint">局域网设备接入：<span class="mono">http://${escapeHtml(s.lanIP)}:${s.port}/v1</span>（key 同上）。手机连不上就到 Windows 防火墙放行 ${s.port} 端口（TCP 入站）。</p>` : ''}
+    ${s.bindLan && s.lanIP ? `<p class="hint">局域网设备接入：<span class="mono">http://${escapeHtml(s.lanIP)}:${escapeHtml(s.port)}/v1</span>（key 同上）。手机连不上就到 Windows 防火墙放行 ${escapeHtml(s.port)} 端口（TCP 入站）。</p>` : ''}
     <p class="hint">ZCode / dsh 等客户端按此配置；key 点「显示」后从设置页复制完整值。开启局域网前建议先把 key 改成自己的密码。</p>`;
 
   // 健康表
@@ -179,15 +208,15 @@ function renderStatus(s) {
     const probeCell = p.enabled === false ? '—'
       : !probe ? '<span class="dot idle"></span>未测'
       : probe.busy ? '<span class="spin">◌</span>探测中'
-      : probe.ok ? `<span class="dot ok"></span>通（${probe.ms}ms）`
+      : probe.ok ? `<span class="dot ok"></span>通（${escapeHtml(probe.ms)}ms）`
       : `<span class="dot bad"></span>不通（${escapeHtml(probe.err || '?')}）`;
     return `<tr>
       <td>${kickTag}<b>${escapeHtml(p.name)}</b></td>
       <td class="wrap mono">${escapeHtml(p.baseUrl)}</td>
-      <td>${p.models.length}</td>
-      <td>${p.quarantined ? '<span style="color:var(--bad)">已剔除(' + p.failures + '/3)</span>' : p.failures ? p.failures + '/3' : '正常'}</td>
+      <td>${escapeHtml(p.models.length)}</td>
+      <td>${p.quarantined ? '<span style="color:var(--bad)">已剔除(' + escapeHtml(p.failures) + '/3)</span>' : p.failures ? escapeHtml(p.failures) + '/3' : '正常'}</td>
       <td>${probeCell}</td>
-      <td>${probe ? fmtClock(probe.time) : '—'}</td>
+      <td>${probe ? escapeHtml(fmtClock(probe.time)) : '—'}</td>
     </tr>`;
   }).join('');
   $('#healthTable').innerHTML = `<thead><tr><th>站点</th><th>地址</th><th>模型数</th><th>失败计数</th><th>探活</th><th>探活时间</th></tr></thead><tbody>${rows}</tbody>`;
@@ -224,7 +253,7 @@ function renderModelGroups() {
       : items;
     if (!filtered.length) continue;
     html += `<div class="model-group">
-      <div class="gtitle">${escapeHtml(name)}（${filtered.length}）</div>
+      <div class="gtitle">${escapeHtml(name)}（${escapeHtml(filtered.length)}）</div>
       ${filtered.map(m => `<span class="chip">${escapeHtml(m)}</span>`).join('')}
     </div>`;
   }
@@ -266,7 +295,7 @@ async function toggleLan() {
 
 /* 修改访问密钥（API Key，可自定义密码） */
 async function changeApiKey() {
-  openModal(`
+  const generation = openModal(`
     <h3>🔑 修改访问密钥（API Key / 密码）</h3>
     <p class="hint">客户端连接本代理用的密码。留空则自动生成随机 key；保存后立即生效，旧客户端需改用新 key。</p>
     <div class="form-grid">
@@ -278,15 +307,19 @@ async function changeApiKey() {
     </div>`);
   $('#ckCancel').onclick = closeModal;
   $('#ckSave').onclick = async () => {
+    if (!isCurrentModal(generation)) return;
     let nk = $('#newKey').value.trim();
     if (!nk) nk = 'sk-' + Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10);
     try {
       await api('/admin/api/settings', { method: 'PUT', body: { apiKey: nk } });
+      if (!isCurrentModal(generation)) return;
       closeModal();
       try { await navigator.clipboard.writeText(nk); toast(`密钥已更新并复制到剪贴板：${nk}（旧客户端需改用新 key）`, 'ok'); }
       catch (e) { toast(`密钥已更新：${nk}（旧客户端需改用新 key）`, 'ok'); }
       setTimeout(() => refreshStatus(), 1500);
-    } catch (e) { toast(e.message, 'err'); }
+    } catch (e) {
+      if (isCurrentModal(generation)) toast(e.message, 'err');
+    }
   };
 }
 
@@ -330,8 +363,8 @@ function renderProvidersTable() {
     // 限速上限 + 当前占用（每秒/每分钟；未配置=不限）
     const rpsLimit = p.rps || 0, rpmLimit = p.rpm || 0;
     const parts = [];
-    if (rpsLimit) parts.push(`${stProv.rpsNow || 0}/${rpsLimit}<span class="hint">/秒</span>`);
-    if (rpmLimit) parts.push(`${stProv.rpmNow || 0}/${rpmLimit}<span class="hint">/分</span>`);
+    if (rpsLimit) parts.push(`${escapeHtml(stProv.rpsNow || 0)}/${escapeHtml(rpsLimit)}<span class="hint">/秒</span>`);
+    if (rpmLimit) parts.push(`${escapeHtml(stProv.rpmNow || 0)}/${escapeHtml(rpmLimit)}<span class="hint">/分</span>`);
     const rpsCell = parts.length
       ? `<span title="限速：超出自动让位给别的站${stProv.cooling429 ? '（当前 429 冷却中）' : ''}">${parts.join(' · ')}${stProv.cooling429 ? ' ⏳' : ''}</span>`
       : '<span class="hint">不限</span>';
@@ -339,20 +372,20 @@ function renderProvidersTable() {
     // 评分来自 /admin/api/status（providers 接口不带 score）
     const sc = stProv.score;
     const scoreCell = (sc && typeof sc.score === 'number' && sc.score >= 0)
-      ? `<span class="progress" title="${escapeHtml(sc.detail || '')}"><i class="${sc.score >= 70 ? 'p-hi' : sc.score >= 40 ? 'p-mid' : 'p-lo'}" style="--p:${Math.max(0, Math.min(100, sc.score))}%"></i></span> ${sc.score}`
+      ? `<span class="progress" title="${escapeHtml(sc.detail || '')}"><i class="${sc.score >= 70 ? 'p-hi' : sc.score >= 40 ? 'p-mid' : 'p-lo'}" style="--p:${Math.max(0, Math.min(100, sc.score))}%"></i></span> ${escapeHtml(sc.score)}`
       : enabled ? '计算中…' : '—';
     const pi2 = list.findIndex(x => x.name === p.name);
     return `<tr draggable="true" data-row="${escapeHtml(p.name)}">
       <td class="drag-col" title="拖动此行调整顺序"><span class="drag-handle">⠿</span></td>
-      <td>${pi2 + 1}</td>
+      <td>${escapeHtml(pi2 + 1)}</td>
       <td><b>${escapeHtml(p.name)}</b>${apiTag}${statusTag}</td>
       <td class="wrap mono">${escapeHtml(p.baseUrl)}${insecure}</td>
-      <td>${p.models.length}</td>
+      <td>${escapeHtml(p.models.length)}</td>
       <td>${rpsCell}</td>
       <td title="${sc ? escapeHtml(sc.detail || '') : ''}">${scoreCell}</td>
       <td><label class="chk"><input type="checkbox" data-toggle="${escapeHtml(p.name)}" ${enabled ? 'checked' : ''}></label></td>
       <td>${pc}</td>
-      <td>${pi2 + 1}</td>
+      <td>${escapeHtml(pi2 + 1)}</td>
       <td>
         <button class="btn sm" data-up="${escapeHtml(p.name)}" title="上移一位">↑</button>
         <button class="btn sm" data-down="${escapeHtml(p.name)}" title="下移一位">↓</button>
@@ -522,9 +555,14 @@ $('#cleanKickedBtn').onclick = async () => {
 };
 
 function openProviderModal(name) {
-  const p = name ? providersCache.list.find(x => x.name === name) : null;
+  const p = name == null ? null : providersCache.list.find(x => x.name === name);
+  if (name != null && !p) {
+    toast(`原站「${name}」已不存在，请刷新后重试`, 'err');
+    return;
+  }
   const aliases = p ? Object.entries(p.aliases || {}) : [];
-  openModal(`
+  const pModels = p && Array.isArray(p.models) ? p.models : [];
+  const generation = openModal(`
     <h3>${p ? '编辑' : '新增'}中转站</h3>
     <div class="form-grid">
       <label>站名（唯一标识）<input id="fName" value="${p ? escapeHtml(p.name) : ''}" placeholder="如 myapi"></label>
@@ -532,7 +570,7 @@ function openProviderModal(name) {
       <label>上游协议<select id="fApi"><option value="chat" ${!p || p.api !== 'responses' ? 'selected' : ''}>Chat Completions（默认）</option><option value="responses" ${p && p.api === 'responses' ? 'selected' : ''}>Responses（Codex 协议）</option></select><span class="hint">只接受 Responses 的站（如 jarvisai.to）选 Responses；代理会自动适配客户端格式。</span></label>
       <label>API Key<input id="fKey" type="password" placeholder="${p ? '留空保持不变（当前 ' + escapeHtml(p.key) + '）' : 'sk-...'}"></label>
       <label>模型列表（每行一个）
-        <textarea id="fModels" rows="6" placeholder="每行一个模型名，或点下方按钮自动获取">${p ? p.models.join('\n') : ''}</textarea>
+        <textarea id="fModels" rows="6" placeholder="每行一个模型名，或点下方按钮自动获取"></textarea>
       </label>
       <div class="inline">
         <button id="fFetch" class="btn">🔍 自动获取模型列表（用上方地址和 key）</button>
@@ -545,8 +583,8 @@ function openProviderModal(name) {
       </label>
       <label>限速上限（留空=不限）
         <div class="inline">
-          <input id="fRps" type="number" min="0" step="1" value="${p && p.rps ? p.rps : ''}" placeholder="每秒 N 次" style="width:120px">
-          <input id="fRpm" type="number" min="0" step="1" value="${p && p.rpm ? p.rpm : ''}" placeholder="每分钟 N 次" style="width:120px">
+          <input id="fRps" type="number" min="0" step="1" value="${p && p.rps ? escapeHtml(p.rps) : ''}" placeholder="每秒 N 次" style="width:120px">
+          <input id="fRpm" type="number" min="0" step="1" value="${p && p.rpm ? escapeHtml(p.rpm) : ''}" placeholder="每分钟 N 次" style="width:120px">
         </div>
         <span class="hint">上游有请求频率限制时填上（如商汤 deepseek-v4-flash 实测仅 1 次/分钟），超出部分代理会自动让位给别的站，避免撞 429</span>
       </label>
@@ -556,6 +594,7 @@ function openProviderModal(name) {
       <button class="btn" id="fCancel">取消</button>
       <button class="btn primary" id="fSave">保存</button>
     </div>`);
+  $('#fModels').value = pModels.map(model => String(model ?? '')).join('\n');
 
   $('#fAddAlias').onclick = () => {
     const holder = $('#fAliasRows');
@@ -567,49 +606,72 @@ function openProviderModal(name) {
     if (btn) btn.closest('.alias-row').remove();
   });
   $('#fFetch').onclick = async () => {
+    if (!isCurrentModal(generation)) return;
     const btn = $('#fFetch');
+    const note = $('#fFetchNote');
+    const area = $('#fCheckboxArea');
+    const modelTextarea = $('#fModels');
     btn.disabled = true;
-    $('#fFetchNote').textContent = '探测中…';
+    note.textContent = '探测中…';
     try {
       const r = await api('/admin/api/probe-models', {
         method: 'POST',
         body: { baseUrl: $('#fBase').value.trim(), key: $('#fKey').value.trim(), name: p ? p.name : undefined },
       });
+      if (!isCurrentModal(generation)) return;
       if (r.ok) {
         // 渲染可滑动勾选列表 + 全选/取消全选按钮
-        const area = $('#fCheckboxArea');
+        const models = Array.isArray(r.models) ? r.models : [];
         area.innerHTML =
           `<div style="display:flex;gap:8px;padding:6px 10px;border-bottom:2px solid var(--border);position:sticky;top:0;background:var(--card);z-index:1">
             <button class="btn sm" id="fSelectAll">全选</button>
             <button class="btn sm" id="fDeselectAll">取消全选</button>
-            <span class="hint" style="margin-left:auto;align-self:center">已选 <b id="fSelCount">${r.count}</b> / ${r.count}</span>
+            <span class="hint" style="margin-left:auto;align-self:center">已选 <b id="fSelCount">${escapeHtml(models.length)}</b> / ${escapeHtml(models.length)}</span>
           </div>` +
-          r.models.map((m, idx) =>
-            `<label class="f-model-row"><input type="checkbox" class="f-model-cb" checked data-idx="${idx}"> <span class="mono">${escapeHtml(m)}</span><span class="hint" style="margin-left:auto">#${idx + 1}</span></label>`
+          models.map((model, idx) =>
+            `<label class="f-model-row"><input type="checkbox" class="f-model-cb" checked data-idx="${escapeHtml(idx)}"> <span class="mono">${escapeHtml(model)}</span><span class="hint" style="margin-left:auto">#${escapeHtml(idx + 1)}</span></label>`
           ).join('');
         area.style.display = 'block';
         const updateCount = () => {
-          const total = area.querySelectorAll('.f-model-cb').length;
           const sel = area.querySelectorAll('.f-model-cb:checked').length;
-          $('#fSelCount').textContent = sel;
+          area.querySelector('#fSelCount').textContent = sel;
         };
         const syncToTextarea = () => {
-          const checked = [...area.querySelectorAll('.f-model-cb:checked')].map(c => r.models[parseInt(c.dataset.idx)]);
-          const manual = $('#fModels').value.split('\n').map(s => s.trim()).filter(s => s && !r.models.includes(s));
-          $('#fModels').value = [...checked, ...manual].join('\n');
+          if (!isCurrentModal(generation)) return;
+          const checked = [...area.querySelectorAll('.f-model-cb:checked')].map(c => models[parseInt(c.dataset.idx, 10)]);
+          const manual = modelTextarea.value.split('\n').map(s => s.trim()).filter(s => s && !models.includes(s));
+          modelTextarea.value = [...checked, ...manual].join('\n');
         };
-        area.addEventListener('change', () => { updateCount(); syncToTextarea(); });
-        $('#fSelectAll').onclick = () => { area.querySelectorAll('.f-model-cb').forEach(cb => cb.checked = true); updateCount(); syncToTextarea(); };
-        $('#fDeselectAll').onclick = () => { area.querySelectorAll('.f-model-cb').forEach(cb => cb.checked = false); updateCount(); syncToTextarea(); };
-        $('#fFetchNote').innerHTML = `✅ 获取到 <b>${r.count}</b> 个模型`;
+        area.addEventListener('change', () => {
+          if (!isCurrentModal(generation)) return;
+          updateCount();
+          syncToTextarea();
+        });
+        $('#fSelectAll').onclick = () => {
+          if (!isCurrentModal(generation)) return;
+          area.querySelectorAll('.f-model-cb').forEach(cb => cb.checked = true);
+          updateCount();
+          syncToTextarea();
+        };
+        $('#fDeselectAll').onclick = () => {
+          if (!isCurrentModal(generation)) return;
+          area.querySelectorAll('.f-model-cb').forEach(cb => cb.checked = false);
+          updateCount();
+          syncToTextarea();
+        };
+        note.textContent = `✅ 获取到 ${models.length} 个模型`;
       } else {
-        $('#fFetchNote').textContent = `❌ ${r.error || r.err}`;
+        note.textContent = `❌ ${r.error || r.err || '获取失败'}`;
       }
-    } catch (err) { $('#fFetchNote').textContent = `❌ ${err.message}`; }
-    btn.disabled = false;
+    } catch (err) {
+      if (isCurrentModal(generation)) note.textContent = `❌ ${err.message}`;
+    } finally {
+      if (isCurrentModal(generation)) btn.disabled = false;
+    }
   };
   $('#fCancel').onclick = closeModal;
   $('#fSave').onclick = async () => {
+    if (!isCurrentModal(generation)) return;
     const btn = $('#fSave');
     btn.disabled = true;
     const list = JSON.parse(JSON.stringify(providersCache.list));
@@ -630,27 +692,45 @@ function openProviderModal(name) {
       enabled: $('#fEnabled').checked,
     };
     // 限速：填 0 或留空 = 不限速。**必须显式传 0**（不能 delete）——
-// 因为后端 PUT /admin/api/providers 用 {...old, ...np} 合并，np 缺字段时 old 的旧限速值会被原样保留，导致"设 0 保存不了"。
+    // 因为后端 PUT /admin/api/providers 用 {...old, ...np} 合并，np 缺字段时 old 的旧限速值会被原样保留，导致"设 0 保存不了"。
     const rpsVal = parseInt($('#fRps').value, 10);
     item.rps = rpsVal > 0 ? rpsVal : 0;
     const rpmVal = parseInt($('#fRpm').value, 10);
     item.rpm = rpmVal > 0 ? rpmVal : 0;
     if (!item.name || !item.baseUrl || !item.models.length) { toast('站名、地址、模型列表不能为空', 'err'); btn.disabled = false; return; }
-    const idx = list.findIndex(x => x.name === item.name);
-    if (p && idx >= 0) {
-      const merged = { ...list[idx], ...item };
-      if (!item.key) merged.key = list[idx].key;
-      list[idx] = merged;
+
+    const originalIdx = p ? list.findIndex(x => x.name === p.name) : -1;
+    const hasCollision = list.some((x, index) => index !== originalIdx && x.name === item.name);
+    if (p && originalIdx < 0) {
+      toast(`原站「${p.name}」已不存在，请刷新后重试`, 'err');
+      btn.disabled = false;
+      return;
+    }
+    if (hasCollision) {
+      toast(`已存在同名站「${item.name}」，请换名字或用编辑`, 'err');
+      btn.disabled = false;
+      return;
+    }
+
+    if (p) {
+      const merged = { ...list[originalIdx], ...item };
+      if (!item.key) merged.key = list[originalIdx].key;
+      list[originalIdx] = merged;
     } else {
-      if (idx >= 0) { toast(`已存在同名站「${item.name}」，请换名字或用编辑`, 'err'); btn.disabled = false; return; }
       list.push(item);
     }
+    const renames = p && p.name !== item.name ? [{ from: p.name, to: item.name }] : [];
     try {
-      await api('/admin/api/providers', { method: 'PUT', body: { mtime: providersCache.mtime, list } });
+      await api('/admin/api/providers', { method: 'PUT', body: { mtime: providersCache.mtime, list, renames } });
+      if (!isCurrentModal(generation)) return;
       toast('已保存，配置热加载约 2 秒后生效', 'ok');
       closeModal();
       renderProviders();
-    } catch (err) { toast(err.message, 'err'); btn.disabled = false; }
+    } catch (err) {
+      if (!isCurrentModal(generation)) return;
+      toast(err.message, 'err');
+      btn.disabled = false;
+    }
   };
 }
 function aliasRowHtml(k, v) {
@@ -692,6 +772,13 @@ function fillKeys(text) {
   return String(text || '').replace(/\{\{KEY_\d+\}\}/g, (m) => keyMap[m] || m);
 }
 
+const CHAT_ROLE_CLASSES = Object.freeze({ user: 'user', assistant: 'assistant' });
+function chatRoleClass(role) {
+  return Object.prototype.hasOwnProperty.call(CHAT_ROLE_CLASSES, role)
+    ? CHAT_ROLE_CLASSES[role]
+    : null;
+}
+
 // 流式渲染节流：每动画帧最多重绘一次（避免每个 SSE chunk 全量重绘卡顿）
 let renderScheduled = false;
 function scheduleRender() {
@@ -704,17 +791,21 @@ function renderChat() {
   const streaming = assistantAbort !== null; // 流式中
   box.innerHTML = chatStore.map((m, idx) => {
     if (m.role === 'sysline') return `<div class="sysline">${escapeHtml(m.content)}</div>`;
+    const roleClass = chatRoleClass(m.role);
+    if (!roleClass) return `<div class="sysline">${escapeHtml(m.content)}</div>`;
     // 工具结果虽以 user 角色注入（便于回传 AI），但不是用户发言：渲染成可折叠的系统块，不占用户气泡
     if (m.role === 'user' && String(m.content).startsWith('[系统工具结果]')) {
       const payload = String(m.content).slice('[系统工具结果]'.length).trim();
       return `<details class="tool-result"><summary>🔧 工具结果</summary><pre>${escapeHtml(payload)}</pre></details>`;
     }
-    const body = m.role === 'assistant' ? renderMarkdown(m.content) : escapeHtml(m.content);
-    const cursor = (streaming && idx === chatStore.length - 1 && m.role === 'assistant') ? '<span class="cursor-blink">▍</span>' : '';
-    const reasonBlock = (m.role === 'assistant' && m.reasoning)
-      ? `<details class="tool-result reason"><summary>💭 思考过程（${m.reasoning.length} 字）</summary><pre>${escapeHtml(m.reasoning)}</pre></details>`
+    const isAssistant = m.role === 'assistant';
+    const body = isAssistant ? renderMarkdown(m.content) : escapeHtml(m.content);
+    const roleLabel = roleClass === 'user' ? '我' : '助手';
+    const cursor = (streaming && idx === chatStore.length - 1 && isAssistant) ? '<span class="cursor-blink">▍</span>' : '';
+    const reasonBlock = (isAssistant && m.reasoning)
+      ? `<details class="tool-result reason"><summary>💭 思考过程（${escapeHtml(m.reasoning.length)} 字）</summary><pre>${escapeHtml(m.reasoning)}</pre></details>`
       : '';
-    return `<div class="msg ${m.role}"><div class="who">${m.role === 'user' ? '我' : '助手'}</div>${reasonBlock}<div class="body">${body}${cursor}</div></div>`;
+    return `<div class="msg ${roleClass}"><div class="who">${roleLabel}</div>${reasonBlock}<div class="body">${body}${cursor}</div></div>`;
   }).join('');
   box.scrollTop = box.scrollHeight;
 }
@@ -808,6 +899,15 @@ $('#chatBox').addEventListener('click', (e) => {
 });
 
 /* 助手配置区 */
+function setModelOptions(select, models) {
+  select.textContent = '';
+  for (const model of models) {
+    const option = document.createElement('option');
+    option.value = String(model ?? '');
+    option.textContent = String(model ?? '');
+    select.appendChild(option);
+  }
+}
 function checkAssistantSetup() {
   const a = lastStatus && lastStatus.assistant;
   const setup = $('#assistantSetup'), main = $('#assistantMain');
@@ -832,8 +932,9 @@ $('#asFetchModels').onclick = async () => {
   try {
     const r = await api('/admin/api/probe-models', { method: 'POST', body: { baseUrl: $('#asBaseUrl').value.trim(), key: $('#asKey').value.trim() } });
     if (r.ok) {
-      $('#asModel').innerHTML = r.models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
-      toast(`获取到 ${r.count} 个模型`, 'ok');
+      const models = Array.isArray(r.models) ? r.models : [];
+      setModelOptions($('#asModel'), models);
+      toast(`获取到 ${models.length} 个模型`, 'ok');
     } else toast(r.error || r.err, 'err');
   } catch (e) { toast(e.message, 'err'); }
   btn.disabled = false;
@@ -902,19 +1003,22 @@ async function sendChat() {
     chatStore.push({ role: 'sysline', content: `🔍 正在自动探测 ${urlMatch[0]} 支持的模型…` });
     renderChat();
     const probeBase = urlMatch[0];
+    const probeGeneration = modalGeneration;
     try {
       const r = await api('/admin/api/probe-models', { method: 'POST', body: { baseUrl: probeBase, key: found[0] } });
+      if (!isCurrentModal(probeGeneration)) return;
       if (r.ok) {
+        const models = Array.isArray(r.models) ? r.models : [];
         // 直接弹应用确认框（跳过 AI 对话，一步到位）
-        openModal(`
+        const generation = openModal(`
           <h3>➕ 新增中转站 — ${escapeHtml(extractName(probeBase))}</h3>
           <div class="form-grid">
             <label>站名<input id="amName" value="${escapeHtml(extractName(probeBase))}" placeholder="唯一标识名"></label>
             <label>地址<input id="amBase" value="${escapeHtml(probeBase)}" readonly class="input"></label>
             <label>API Key<input id="amKey" type="password" value="${escapeHtml(found[0])}" readonly class="input"></label>
-            <label>模型（勾选要添加的，${r.count} 个声明）
+            <label>模型（勾选要添加的，${escapeHtml(models.length)} 个声明）
               <div id="amModels" style="max-height:200px;overflow-y:auto;border:1px solid var(--border);border-radius:6px;padding:6px">
-                ${r.models.map(m => `<label style="display:block;margin:2px 0"><input type="checkbox" class="am-model" checked value="${escapeHtml(m)}"> ${escapeHtml(m)}</label>`).join('')}
+                ${models.map(model => `<label style="display:block;margin:2px 0"><input type="checkbox" class="am-model" checked value="${escapeHtml(model)}"> ${escapeHtml(model)}</label>`).join('')}
               </div>
             </label>
           </div>
@@ -924,16 +1028,20 @@ async function sendChat() {
           </div>`);
         $('#amCancel').onclick = closeModal;
         $('#amConfirm').onclick = async () => {
-          const models = [...document.querySelectorAll('.am-model:checked')].map(c => c.value);
-          if (!models.length) { toast('请至少勾选一个模型', 'err'); return; }
+          if (!isCurrentModal(generation)) return;
+          const selectedModels = [...document.querySelectorAll('.am-model:checked')].map(c => c.value);
+          if (!selectedModels.length) { toast('请至少勾选一个模型', 'err'); return; }
           const name = $('#amName').value.trim();
           if (!name) { toast('请输入站名', 'err'); return; }
           try {
-            await api('/admin/api/apply', { method: 'POST', body: { ops: [{ action: 'add', provider: { name, baseUrl: probeBase, key: found[0], models, aliases: {} } }], source: '手动' } });
-            toast(`✅ 已添加 ${name}（${models.length} 个模型）`, 'ok');
+            await api('/admin/api/apply', { method: 'POST', body: { ops: [{ action: 'add', provider: { name, baseUrl: probeBase, key: found[0], models: selectedModels, aliases: {} } }], source: '手动' } });
+            if (!isCurrentModal(generation)) return;
+            toast(`✅ 已添加 ${name}（${selectedModels.length} 个模型）`, 'ok');
             closeModal();
             refreshStatus();
-          } catch (e) { toast(e.message, 'err'); }
+          } catch (e) {
+            if (isCurrentModal(generation)) toast(e.message, 'err');
+          }
         };
         // 不再继续发给 AI 对话
         return;
@@ -942,6 +1050,7 @@ async function sendChat() {
         finalText = masked + `\n\n[系统自动探测失败：${r.error || r.err}，请如实告知用户并让其检查地址/key，禁止编造模型列表]`;
       }
     } catch (e) {
+      if (!isCurrentModal(probeGeneration)) return;
       chatStore.push({ role: 'sysline', content: `❌ 探测失败：${e.message}` });
     }
     // 把末条 user 消息替换为带探测注记的版本（AI 需要）
@@ -1297,6 +1406,16 @@ async function runCheckTool(args) {
 }
 
 /* 提案渲染与应用 */
+const PROPOSAL_ACTION_LABELS = Object.freeze({
+  add: '➕ 新增',
+  update: '✏️ 更新',
+  delete: '🗑️ 删除',
+});
+function proposalActionLabel(action) {
+  return Object.prototype.hasOwnProperty.call(PROPOSAL_ACTION_LABELS, action)
+    ? PROPOSAL_ACTION_LABELS[action]
+    : '未知操作';
+}
 function normUrl(u) { return String(u || '').trim().replace(/\/+$/, '').toLowerCase(); }
 async function addProposals(ops) {
   // baseUrl 幻觉校验：必须出现在用户历史消息中
@@ -1317,13 +1436,15 @@ async function addProposals(ops) {
     const card = document.createElement('div');
     card.className = 'proposal';
     card.dataset.name = p.name || '';
+    const actionAllowed = Object.prototype.hasOwnProperty.call(PROPOSAL_ACTION_LABELS, op.action);
+    const actionLabel = proposalActionLabel(op.action);
     const models = Array.isArray(p.models) ? p.models : [];
     const modelChecks = models.length > 50
-      ? `<div class="hint">模型较多（${models.length} 个），默认全选</div><div class="model-checks" data-expanded="0" style="display:none">${models.map((mm, i) => `<label><input type="checkbox" class="pm" checked value="${escapeHtml(mm)}">${escapeHtml(mm)}</label>`).join('')}</div><button class="btn sm" data-expand="1">显示全部模型</button>`
+      ? `<div class="hint">模型较多（${escapeHtml(models.length)} 个），默认全选</div><div class="model-checks" data-expanded="0" style="display:none">${models.map((mm, i) => `<label><input type="checkbox" class="pm" checked value="${escapeHtml(mm)}">${escapeHtml(mm)}</label>`).join('')}</div><button class="btn sm" data-expand="1">显示全部模型</button>`
       : models.map(mm => `<label><input type="checkbox" class="pm" checked value="${escapeHtml(mm)}">${escapeHtml(mm)}</label>`).join('');
     card.innerHTML = `
       <div class="p-head">
-        <b>${op.action === 'add' ? '➕ 新增' : op.action === 'update' ? '✏️ 更新' : op.action === 'delete' ? '🗑️ 删除' : op.action}：${escapeHtml(p.name || '?')}</b>
+        <b>${actionLabel}：${escapeHtml(p.name || '?')}</b>
         ${exists && op.action === 'add' ? '<span class="diff-warn">⚠️ 已存在同名站</span>' : ''}
         ${!urlOk ? '<span class="diff-warn">⚠️ 地址不在你发送的内容中（疑似编造），禁止应用</span>' : ''}
       </div>
@@ -1331,12 +1452,12 @@ async function addProposals(ops) {
         ${p.baseUrl ? `<div>地址：<span class="mono">${escapeHtml(p.baseUrl)}</span></div>` : ''}
         ${p.api ? `<div>上游协议：<span class="chip">${escapeHtml(p.api)}</span></div>` : ''}
         ${p.key ? `<div>key：<span class="mono">${escapeHtml(p.key)}</span>（应用时自动回填真实值）</div>` : ''}
-        ${models.length ? `<div style="margin-top:6px">模型（${models.length} 个，可取消勾选）：</div><div class="model-checks">${modelChecks}</div>` : ''}
+        ${models.length ? `<div style="margin-top:6px">模型（${escapeHtml(models.length)} 个，可取消勾选）：</div><div class="model-checks">${modelChecks}</div>` : ''}
         ${p.aliases && Object.keys(p.aliases).length ? `<div style="margin-top:6px">别名：${Object.entries(p.aliases).map(([k, v]) => `<span class="chip">${escapeHtml(k)} → ${escapeHtml(v)}</span>`).join('')}</div>` : ''}
         ${exists && op.action === 'update' ? diffSummary(exists, p) : ''}
       </div>
       <div class="p-actions">
-        <button class="btn primary" data-apply ${(!urlOk || (exists && op.action === 'add')) ? 'disabled' : ''}>✔ 应用此变更</button>
+        <button class="btn primary" data-apply ${(!actionAllowed || !urlOk || (exists && op.action === 'add')) ? 'disabled' : ''}>✔ 应用此变更</button>
         <button class="btn" data-ignore>✖ 忽略</button>
         <span class="hint">应用后新站优先级排最后，可到「Provider 管理」调整</span>
       </div>`;
@@ -1393,6 +1514,10 @@ $('#chatBox').addEventListener('click', async (e) => {
     }
     return;
   }
+  if (!op || !Object.prototype.hasOwnProperty.call(PROPOSAL_ACTION_LABELS, op.action)) {
+    toast('未知操作，已拒绝应用', 'err');
+    return;
+  }
   // 应用
   btn.disabled = true;
   btn.textContent = '应用中…';
@@ -1446,7 +1571,7 @@ $('#clearChatBtn').onclick = async () => {
 };
 
 $('#manualJsonBtn').onclick = () => {
-  openModal(`
+  const generation = openModal(`
     <h3>手动应用变更 JSON</h3>
     <p class="hint">格式与助手提案一致：[{"action":"add","provider":{...}}]。此处 key 直接写明文（不经过 AI，不出境）。已有站的 key 写空串表示保持不变。</p>
     <textarea id="mjText" placeholder='[{"action":"add","provider":{"name":"myapi","baseUrl":"https://...","key":"sk-xxx","models":["m1"],"aliases":{}}}]'></textarea>
@@ -1456,14 +1581,18 @@ $('#manualJsonBtn').onclick = () => {
     </div>`);
   $('#mjCancel').onclick = closeModal;
   $('#mjApply').onclick = async () => {
+    if (!isCurrentModal(generation)) return;
     let ops;
     try { ops = JSON.parse($('#mjText').value); } catch (e) { toast('JSON 解析失败：' + e.message, 'err'); return; }
     if (!Array.isArray(ops)) ops = [ops];
     try {
       const r = await api('/admin/api/apply', { method: 'POST', body: { ops, source: '手动' } });
+      if (!isCurrentModal(generation)) return;
       toast(`已应用：${r.applied.join('；')}`, 'ok');
       closeModal();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) {
+      if (isCurrentModal(generation)) toast(err.message, 'err');
+    }
   };
 };
 
@@ -1488,23 +1617,23 @@ async function refreshMemory() {
         <button class="btn sm danger" data-dellongterm="${i}">删</button></div>`).join('') || '<span class="hint">暂无长期记忆（从对话自动提取）</span>';
     $('#memoryPanel').innerHTML = `
       <details class="mem-collapse">
-        <summary>🧠 长期记忆（${(mem.longterm || []).length}）</summary>
+        <summary>🧠 长期记忆（${escapeHtml((mem.longterm || []).length)}）</summary>
         <div class="mem-body">${longterm}</div>
       </details>
       <details class="mem-collapse">
-        <summary>📔 日记（${(mem.diary || []).length}）</summary>
+        <summary>📔 日记（${escapeHtml((mem.diary || []).length)}）</summary>
         <div class="mem-body">${diary}</div>
       </details>
       <details class="mem-collapse">
-        <summary>偏好记忆（${(mem.preferences || []).length}）</summary>
+        <summary>偏好记忆（${escapeHtml((mem.preferences || []).length)}）</summary>
         <div class="mem-body">${prefs}</div>
       </details>
       <details class="mem-collapse">
-        <summary>未应用资源（${(mem.stash || []).length}）</summary>
+        <summary>未应用资源（${escapeHtml((mem.stash || []).length)}）</summary>
         <div class="mem-body">${stash}</div>
       </details>
       <details class="mem-collapse">
-        <summary>变更历史（${(mem.changelog || []).length}）</summary>
+        <summary>变更历史（${escapeHtml((mem.changelog || []).length)}）</summary>
         <div class="mem-body">${changes}</div>
       </details>
       <button class="btn sm danger" id="memClear">清空全部记忆</button>`;
@@ -1563,7 +1692,7 @@ function statsTable(map) {
     const rate = c.reqs ? Math.round(c.ok / c.reqs * 100) : 0;
     const avg = c.reqs ? Math.round(c.ms / c.reqs) : 0;
     const hit = c.tin ? Math.round((c.cached || 0) / c.tin * 100) : 0;
-    return `<tr><td>${escapeHtml(n)}</td><td>${c.reqs}</td><td>${c.ok}</td><td>${c.fail}</td><td>${rate}%</td><td>${avg}ms</td><td>${fmtTokens(c.tin || 0)}</td><td>${fmtTokens(c.tout || 0)}</td><td>${c.cached ? fmtTokens(c.cached) : '-'}</td><td>${c.tin ? hit + '%' : '-'}</td></tr>`;
+    return `<tr><td>${escapeHtml(n)}</td><td>${escapeHtml(c.reqs)}</td><td>${escapeHtml(c.ok)}</td><td>${escapeHtml(c.fail)}</td><td>${escapeHtml(rate)}%</td><td>${escapeHtml(avg)}ms</td><td>${escapeHtml(fmtTokens(c.tin || 0))}</td><td>${escapeHtml(fmtTokens(c.tout || 0))}</td><td>${c.cached ? escapeHtml(fmtTokens(c.cached)) : '-'}</td><td>${c.tin ? escapeHtml(hit) + '%' : '-'}</td></tr>`;
   }).join('');
   return `<thead><tr><th>名称</th><th>请求数</th><th>成功</th><th>失败</th><th>成功率</th><th>平均延迟</th><th>输入token</th><th>输出token</th><th>缓存命中</th><th>命中率</th></tr></thead><tbody>${rows}</tbody>`;
 }
@@ -1623,9 +1752,9 @@ async function refreshStats() {
     $('#statsModelTable').innerHTML = statsTable(s.byModel);
     const rate = s.clientReqs ? Math.round(s.clientOk / s.clientReqs * 100) : 0;
     const hist = (s.history || []).map(h => `<tr>
-      <td>${fmtClock(h.t)}</td><td class="mono">${escapeHtml(h.model)}</td><td>${escapeHtml(h.provider)}</td>
-      <td>${h.ms}ms</td><td>${h.code}</td><td>${h.ok ? '✅' : '❌'}</td><td>${h.stream ? '流式' : ''}</td></tr>`).join('');
-    $('#historyTable').innerHTML = `<thead><tr><th>时间</th><th>模型</th><th>站点</th><th>耗时</th><th>状态码</th><th>结果</th><th>方式</th></tr></thead>
+      <td>${escapeHtml(fmtClock(h.t))}</td><td class="mono">${escapeHtml(h.model)}</td><td>${escapeHtml(h.provider)}</td>
+      <td>${escapeHtml(h.ms)}ms</td><td title="${h.out ? '输出 ' + escapeHtml(h.out) + ' tokens' : '上游未返回 usage，无法计算'}">${h.tps != null ? escapeHtml(h.tps.toFixed(1)) + ' t/s' : '—'}</td><td>${escapeHtml(h.code)}</td><td>${h.ok ? '✅' : '❌'}</td><td>${h.stream ? '流式' : ''}</td></tr>`).join('');
+    $('#historyTable').innerHTML = `<thead><tr><th>时间</th><th>模型</th><th>站点</th><th>耗时</th><th>速度</th><th>状态码</th><th>结果</th><th>方式</th></tr></thead>
       <tbody>${hist || '<tr><td class="hint">暂无请求记录</td></tr>'}</tbody>`;
   } catch (e) {}
 }
@@ -1655,7 +1784,7 @@ function renderLogBox() {
   const items = filter ? logItems.filter(l => l.line.toLowerCase().includes(filter)) : logItems;
   $('#logBox').innerHTML = items.map(l => {
     const cls = /❌|💥|失败/.test(l.line) ? 'err' : /⚠️|🔄/.test(l.line) ? 'warn' : '';
-    return `<div class="log-line ${cls}">[${fmtClock(l.t)}] ${escapeHtml(l.line)}</div>`;
+    return `<div class="log-line ${cls}">[${escapeHtml(fmtClock(l.t))}] ${escapeHtml(l.line)}</div>`;
   }).join('');
   const box = $('#logBox');
   if (logAutoScroll) box.scrollTop = box.scrollHeight;

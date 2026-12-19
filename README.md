@@ -15,18 +15,24 @@
 - **🥊 废站自动踢**：探活连续失败 + 复验确认真死 → 自动踢出局（不再探测），通知你受影响的模型；手动启用可随时救回
 - **⚡ 智能路由**：按实时评分（当日真实延迟 + 成功率 + 探活状态）自动选最快的站；某站慢了自动让位，无需手动调优先级；一键开关回退固定优先级
 - **🔄 自动故障转移**：401/402/403/404/424/429/限流/空响应自动换下一个站
-- **🛡️ 崩溃自愈**：看护进程自动重启（指数退避）、僵死检测、心跳防僵尸、配置原子写防损坏
+- **🛡️ 崩溃自愈**：看护进程自动重启（指数退避，取消过期重启并防止双启）、僵死检测、心跳防僵尸、配置原子写防损坏
 - **🖥️ 网页控制台**（全中文）：总览/评分/用量统计（按天分桶）/实时日志/推荐模型实测，深浅色主题，支持流式中断、模型搜索
-- **🔒 本地安全**：仅监听 127.0.0.1，Host/Origin 校验，接口不回显完整 key，AI 对话中 key 自动占位符保护
+- **🔒 本地安全**：默认仅监听 127.0.0.1；`bindLan=true` 时 `/v1/*` 可供局域网客户端访问，但管理页面与 `/admin/*` 始终限定本机；Host/Origin 精确校验、接口不回显完整 key，日志不记录提示词或上游错误正文
 
 ### 🚀 快速开始
 
-1. 安装 [Node.js](https://nodejs.org)（任意现代版本）
+1. 安装 [Node.js](https://nodejs.org) 18 或更高版本
 2. 双击 `启动路由代理.bat`（或 `start-hidden.vbs`）
 3. 右下角托盘出现图标，双击打开控制台 http://127.0.0.1:3099/
 4. 按控制台首页的三步引导：配 AI 助手 → 贴第一个站 → 开始用
 
 客户端接入：`Base URL = http://127.0.0.1:3099/v1`，`API Key = sk-router`
+
+### 安全与局域网访问
+
+默认监听 `127.0.0.1`。如需手机/局域网客户端接入，可在管理面板设置中开启 `bindLan`，此时 `/v1/*` API 会监听所有网络接口；管理网页和 `/admin/*` 管理 API 仍拒绝非本机回环来源。启用前请设置强 API Key，并仅在可信局域网使用。
+
+`/v1/*` 请求体最大 20 MiB（含 chunked）；日志不会记录提示词或上游错误响应正文。
 
 ### 🤖 AI 助手能做什么
 
@@ -61,18 +67,24 @@ settings.json        开关与助手配置（autoKick/smartRouting 等）
 - **🥊 Auto-kick dead endpoints** — 3 consecutive probe failures + re-verification → kicked out (no longer probed), with a notification listing affected models. Manual re-enable anytime.
 - **⚡ Smart routing** — picks the best-scoring endpoint (today's real latency + success rate + probe status) for every request. Slow endpoints step aside automatically. One-click fallback to fixed priority.
 - **🔄 Auto failover** across 401/402/403/404/424/429/rate-limit/empty responses.
-- **🛡️ Self-healing** — supervisor with exponential-backoff restart, zombie detection, heartbeat, atomic config writes.
+- **🛡️ Self-healing** — exponential-backoff restarts with stale timer cancellation and duplicate-start protection, zombie detection, heartbeat, atomic config writes.
 - **🖥️ Web console** — overview, per-endpoint scores, daily usage stats, live logs, stability-tested model recommendations; dark/light themes; stream interruption & model search.
-- **🔒 Local-only security** — binds to 127.0.0.1, Host/Origin validation, masked keys in every API response, placeholder protection for keys in AI chats.
+- **🔒 Local security** — binds to 127.0.0.1 by default; `bindLan=true` exposes `/v1/*` to LAN clients while the console and `/admin/*` stay loopback-only; exact Host/Origin checks, masked keys, and no prompt or upstream error-body text in logs.
 
 ### Quick Start
 
-1. Install [Node.js](https://nodejs.org)
+1. Install [Node.js](https://nodejs.org), version 18 or later.
 2. Double-click `start-hidden.vbs` (or `启动路由代理.bat`)
 3. Tray icon appears — double-click it to open the console at http://127.0.0.1:3099/
 4. Follow the 3-step onboarding guide.
 
 Client setup: `Base URL = http://127.0.0.1:3099/v1`, `API Key = sk-router`
+
+## LAN access and security
+
+The service binds to `127.0.0.1` by default. To connect a phone or another LAN client, enable `bindLan` in console settings; `/v1/*` then listens on all interfaces, while the console and `/admin/*` remain loopback-only. Set a strong API key first and enable this only on a trusted LAN.
+
+`/v1/*` request bodies are limited to 20 MiB, including chunked requests. Logs do not include prompts or upstream error response bodies.
 
 ### License
 

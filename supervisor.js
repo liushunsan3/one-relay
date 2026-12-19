@@ -33,6 +33,7 @@ const state = {
 
 let routerProc = null;
 let trayProc = null;
+let restartTimer = null;
 let shuttingDown = false;
 
 // ============ 运行状态 ============
@@ -133,8 +134,8 @@ const BACKOFFS = [1000, 5000, 15000, 60000];
 let backoffIdx = 0;
 
 function startRouter() {
-  if (shuttingDown || state.stopped) return;
-  routerProc = spawn(process.execPath, ['router.js'], {
+  if (shuttingDown || state.stopped || (routerProc && routerProc.exitCode === null)) return;
+  routerProc = spawn(process.execPath, [path.join(APP_DIR, 'router.js')], {
     cwd: APP_DIR,
     env: { ...process.env, RP_PORT: String(PORT) },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -163,13 +164,21 @@ function startRouter() {
     saveState();
     console.log(`[supervisor] router 退出(code=${code} sig=${signal})，${wait / 1000} 秒后自动重启`);
     notify(`服务异常退出，${wait / 1000} 秒后自动重启（第 ${state.restarts} 次）`);
-    setTimeout(startRouter, wait);
+    if (restartTimer) clearTimeout(restartTimer);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      startRouter();
+    }, wait);
   });
 }
 
 // 托盘「重启服务」/ 僵死后手动恢复：清零失败状态重新拉起
 function manualRestart() {
   console.log('[supervisor] 手动重启服务');
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
   state.stopped = false;
   state.startFails = 0;
   backoffIdx = 0;
@@ -182,24 +191,28 @@ function manualRestart() {
 
 // ============ 僵死检测 ============
 let healthFails = 0;
+function isHealthyModelsResponse(statusCode, body) {
+  if (statusCode !== 200) return false;
+  try {
+    const payload = JSON.parse(body);
+    return !!payload && payload.object === 'list' && Array.isArray(payload.data);
+  } catch (e) { return false; }
+}
+
 function readApiKey() {
   try {
     const s = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'settings.json'), 'utf8'));
-    return s.apiKey || '';
-  } catch (e) { return ''; }
+    return typeof s.apiKey === 'string' && s.apiKey ? s.apiKey : 'sk-router';
+  } catch (e) { return 'sk-router'; }
 }
 setInterval(() => {
-  if (state.stopped || shuttingDown || !routerProc || routerProc.exitCode !== null) return;
+  const checkedProc = routerProc;
+  if (state.stopped || shuttingDown || !checkedProc || checkedProc.exitCode !== null) return;
   let settled = false;
-  const req = http.get({
-    host: '127.0.0.1', port: PORT, path: '/v1/models',
-    headers: { Authorization: `Bearer ${readApiKey()}` },
-    timeout: 8000,
-  }, (res) => { res.resume(); if (!settled) { settled = true; healthFails = 0; } });
-  req.on('timeout', () => req.destroy(new Error('timeout')));
-  req.on('error', () => {
+  const failHealthCheck = () => {
     if (settled) return;
     settled = true;
+    if (routerProc !== checkedProc || checkedProc.exitCode !== null || shuttingDown) return;
     healthFails++;
     if (healthFails >= 4) {
       healthFails = 0;
@@ -207,9 +220,40 @@ setInterval(() => {
       saveState();
       console.log('[supervisor] 健康检查连续 4 次失败，判定僵死，强杀重启');
       notify('服务无响应，已强制重启');
-      killTree(routerProc.pid);
+      killTree(checkedProc.pid);
     }
+  };
+  const req = http.get({
+    host: '127.0.0.1', port: PORT, path: '/v1/models',
+    headers: { Authorization: `Bearer ${readApiKey()}` },
+    timeout: 8000,
+  }, (res) => {
+    const chunks = [];
+    let responseBytes = 0;
+    res.on('data', (chunk) => {
+      responseBytes += chunk.length;
+      if (responseBytes > 1024 * 1024) {
+        failHealthCheck();
+        res.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    res.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      if (!isHealthyModelsResponse(res.statusCode, body)) {
+        failHealthCheck();
+        return;
+      }
+      if (!settled && routerProc === checkedProc && checkedProc.exitCode === null) {
+        settled = true;
+        healthFails = 0;
+      }
+    });
+    res.on('error', failHealthCheck);
   });
+  req.on('timeout', () => req.destroy(new Error('timeout')));
+  req.on('error', failHealthCheck);
 }, 30000);
 
 // ============ 心跳（router/托盘据此判断 supervisor 是否存活） ============
@@ -221,6 +265,10 @@ setInterval(() => {
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (restartTimer) {
+    clearTimeout(restartTimer);
+    restartTimer = null;
+  }
   console.log('[supervisor] 退出：清理全部子进程');
   try { fs.appendFileSync(TRAY_CMD_FILE, 'quit\n'); } catch (e) {}
   killTree(routerProc && routerProc.pid, () => {

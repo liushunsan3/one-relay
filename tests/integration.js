@@ -54,11 +54,27 @@ function responseCompleted(outputText = 'Hello 🌤', status = 'completed') {
 function handleResponses(req, res, body) {
   assert.strictEqual(req.url, '/v1/responses');
   assert.strictEqual(req.headers.authorization, 'Bearer up-resp');
+  if (JSON.stringify(body.input).includes('RATE_LIMIT_SENTINEL')) {
+    res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: { message: 'PRIVATE_429_BODY_SENTINEL' } }));
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+  if (JSON.stringify(body.input).includes('CANCEL')) {
+    res.write(frame('response.output_text.delta', { type: 'response.output_text.delta', delta: 'cancel soon' }, false));
+    const timer = setTimeout(() => {
+      if (!res.destroyed) sendBytesSplit(res, frame('response.completed', responseCompleted('cancel soon')));
+    }, 5000);
+    res.once('close', () => clearTimeout(timer));
+    return;
+  }
   if (JSON.stringify(body.input).includes('DROP')) {
     res.write(frame('response.output_text.delta', { type: 'response.output_text.delta', delta: 'partial' }, false));
     setTimeout(() => res.destroy(), 5);
     return;
+  }
+  if (JSON.stringify(body.input).includes('RAW_FAIL')) {
+    return sendBytesSplit(res, frame('response.failed', { type: 'response.failed', response: { error: { message: 'raw stream failure', type: 'server_error' } } }));
   }
   if (JSON.stringify(body.input).includes('FAIL')) {
     return sendBytesSplit(res, frame('response.failed', { type: 'response.failed', response: { error: { message: 'mock upstream failure', type: 'server_error' } } }));
@@ -132,6 +148,66 @@ function request(port, method, pathname, headers = {}, body) {
   });
 }
 
+function requestWithDeclaredLength(port, pathname, headers, length) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: pathname, method: 'POST', agent: false, headers: { ...headers, 'Content-Length': String(length) } }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => { clearTimeout(timer); resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }); });
+      res.on('error', fail);
+    });
+    const timer = setTimeout(() => req.destroy(new Error('oversized request timed out')), 15000);
+    const fail = err => { clearTimeout(timer); reject(err); };
+    req.on('error', fail);
+    req.flushHeaders();
+  });
+}
+
+function requestWithChunkedOversize(port, pathname, headers, length) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: pathname, method: 'POST', agent: false, headers });
+    const timer = setTimeout(() => req.destroy(new Error('chunked oversized request timed out')), 30000);
+    const fail = err => { clearTimeout(timer); reject(err); };
+    req.on('error', fail);
+    req.on('response', res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('error', fail);
+      res.on('end', () => {
+        clearTimeout(timer);
+        resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') });
+      });
+    });
+    req.end(Buffer.alloc(length, 0x20));
+  });
+}
+
+function requestAndCancelAfterData(port, pathname, headers, body) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: pathname, method: 'POST', agent: false, headers });
+    let settled = false;
+    const timer = setTimeout(() => req.destroy(new Error('cancelled request timed out')), 15000);
+    const fail = err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+    req.on('response', res => {
+      res.once('data', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        req.destroy();
+        resolve(res.statusCode);
+      });
+      res.on('error', () => {});
+    });
+    req.on('error', fail);
+    req.end(JSON.stringify(body));
+  });
+}
+
 async function waitReady() {
   const until = Date.now() + 15000;
   while (Date.now() < until) {
@@ -176,22 +252,48 @@ async function main() {
   await closeServer(portReservation);
   fs.copyFileSync(routerSource, path.join(fixture, 'router.js'));
   fs.mkdirSync(path.join(fixture, 'public'));
-  fs.writeFileSync(path.join(fixture, 'providers.json'), JSON.stringify([
+  const fixtureProviders = [
     { name: 'responses', baseUrl: `http://127.0.0.1:${mockPort}/v1`, key: 'up-resp', models: ['resp-model'], aliases: {}, api: 'responses', enabled: true },
     { name: 'chat', baseUrl: `http://127.0.0.1:${mockPort}/v1`, key: 'up-chat', models: ['chat-model'], aliases: {}, api: 'chat', enabled: true },
-  ], null, 2));
-  fs.writeFileSync(path.join(fixture, 'settings.json'), JSON.stringify({ apiKey: 'test-key', priority: ['responses', 'chat'], smartRouting: false, autoKick: false, probeIntervalMin: 9999, bindLan: false }));
+  ];
+  fs.writeFileSync(path.join(fixture, 'providers.json'), JSON.stringify(fixtureProviders, null, 2));
+  fs.writeFileSync(path.join(fixture, 'settings.json'), JSON.stringify({ apiKey: 'test-key', priority: ['responses', 'chat'], smartRouting: false, autoKick: false, probeIntervalMin: 9999, bindLan: true }));
   proxyProcess = spawn(process.execPath, [path.join(fixture, 'router.js')], { cwd: fixture, env: { ...process.env, RP_PORT: String(proxyPort) }, stdio: ['ignore', 'pipe', 'pipe'] });
   proxyProcess.stdout.on('data', b => { childOutput = (childOutput + b.toString()).slice(-10000); });
   proxyProcess.stderr.on('data', b => { childOutput = (childOutput + b.toString()).slice(-10000); });
   await waitReady();
 
   const auth = { Authorization: 'Bearer test-key', 'Content-Type': 'application/json' };
+  const adminStatus = await request(proxyPort, 'GET', '/admin/api/status');
+  pass('Loopback admin API accepts local requests without Origin', adminStatus.status === 200);
+  pass('bindLan reports the actual LAN listener state', JSON.parse(adminStatus.body).bindLan === true);
+  const spoofedV1Host = await request(proxyPort, 'GET', '/v1/models', { Authorization: 'Bearer test-key', Host: `192.0.2.10:${proxyPort}` });
+  pass('LAN-bound /v1 client requests are not blocked by admin Host checks', spoofedV1Host.status === 200);
+  const lanAdminHost = await request(proxyPort, 'GET', '/admin/api/status', { Host: `192.0.2.10:${proxyPort}` });
+  pass('Admin API rejects a non-loopback Host even when bindLan is enabled', lanAdminHost.status === 403);
+  const badOrigin = await request(proxyPort, 'GET', '/admin/api/status', { Origin: `http://localhost.attacker.example:${proxyPort}` });
+  pass('Admin Origin rejects localhost lookalike domains', badOrigin.status === 403);
+  const badPortOrigin = await request(proxyPort, 'GET', '/admin/api/status', { Origin: `http://localhost:${proxyPort + 1}` });
+  pass('Admin Origin rejects a different service port', badPortOrigin.status === 403);
+  const userInfoOrigin = await request(proxyPort, 'GET', '/admin/api/status', { Origin: `http://attacker@localhost:${proxyPort}` });
+  pass('Admin Origin rejects URL userinfo', userInfoOrigin.status === 403);
+  const badProbeSetting = await request(proxyPort, 'PUT', '/admin/api/settings', { 'Content-Type': 'application/json' }, { probeIntervalMin: 36000 });
+  pass('Settings API rejects timer values above the Node timer bound', badProbeSetting.status === 400);
+  const oversized = await requestWithDeclaredLength(proxyPort, '/v1/chat/completions', auth, 20 * 1024 * 1024 + 1);
+  pass('Oversized /v1 request is rejected with 413 before buffering', oversized.status === 413 && JSON.parse(oversized.body).error.type === 'request_too_large');
+  const chunkedOversized = await requestWithChunkedOversize(proxyPort, '/v1/chat/completions', auth, 20 * 1024 * 1024 + 1);
+  pass('Chunked oversized /v1 request is rejected with 413 while streaming in', chunkedOversized.status === 413 && JSON.parse(chunkedOversized.body).error.type === 'request_too_large');
+
   const direct = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'resp-model', input: 'string prompt', stream: true, store: false, include: ['reasoning.encrypted_content'], reasoning: { effort: 'high' } });
   pass('Responses streaming returns 200 SSE', direct.status === 200 && (direct.headers['content-type'] || '').includes('text/event-stream'));
   pass('Responses streaming preserves event stream', direct.body.includes('event: response.completed') && direct.body.includes('🌤'));
   const nativeUp = received.findLast(x => x.path === '/v1/responses');
   pass('Responses string input and fields reach upstream', nativeUp.body.input === 'string prompt' && nativeUp.body.store === false && nativeUp.body.include[0] === 'reasoning.encrypted_content' && nativeUp.body.reasoning.effort === 'high' && nativeUp.body.stream === true);
+  const privatePrompt = 'PRIVATE_PROMPT_LOG_SENTINEL_84f126';
+  await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'resp-model', input: privatePrompt, stream: true });
+  pass('Request diagnostics never write prompt text to logs', !childOutput.includes(privatePrompt));
+  const private429 = await request(proxyPort, 'POST', '/v1/chat/completions', auth, { model: 'resp-model', messages: [{ role: 'user', content: 'RATE_LIMIT_SENTINEL' }], stream: false });
+  pass('429 upstream response body is not copied to proxy logs', private429.status === 429 && !childOutput.includes('PRIVATE_429_BODY_SENTINEL'));
 
   const nativeJson = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'resp-model', input: 'string prompt', stream: false });
   pass('Responses non-streaming request aggregates to response JSON', nativeJson.status === 200 && nativeJson.headers['content-type'].includes('application/json') && JSON.parse(nativeJson.body).object === 'response' && JSON.parse(nativeJson.body).status === 'completed');
@@ -216,8 +318,32 @@ async function main() {
 
   const failed = await request(proxyPort, 'POST', '/v1/chat/completions', auth, { model: 'resp-model', messages: [{ role: 'user', content: 'FAIL' }], stream: false });
   pass('Responses failure during Chat aggregation returns clean 502 JSON', failed.status === 502 && failed.headers['content-type'].includes('application/json') && failed.body.includes('mock upstream failure'));
+  const failuresBeforeIncomplete = JSON.parse((await request(proxyPort, 'GET', '/admin/api/status')).body).providers.find(p => p.name === 'responses').failures;
   const incomplete = await request(proxyPort, 'POST', '/v1/chat/completions', auth, { model: 'resp-model', messages: [{ role: 'user', content: 'INCOMPLETE' }], stream: false });
   pass('Responses incomplete is not reported as normal stop', incomplete.status === 200 && JSON.parse(incomplete.body).choices[0].finish_reason === 'length');
+  const afterIncomplete = JSON.parse((await request(proxyPort, 'GET', '/admin/api/status')).body);
+  pass('Valid incomplete response does not count as provider transport failure', afterIncomplete.providers.find(p => p.name === 'responses').failures === failuresBeforeIncomplete);
+  const failedStream = await request(proxyPort, 'POST', '/v1/chat/completions', auth, { model: 'resp-model', messages: [{ role: 'user', content: 'FAIL' }], stream: true });
+  const afterFailedStream = JSON.parse((await request(proxyPort, 'GET', '/admin/api/status')).body);
+  pass('Failed SSE terminal event increments provider failure health', failedStream.status === 200 && afterFailedStream.providers.find(p => p.name === 'responses').failures > 0);
+  await request(proxyPort, 'POST', '/v1/chat/completions', auth, { model: 'resp-model', messages: [{ role: 'user', content: 'restore health' }], stream: true });
+  const afterSuccess = JSON.parse((await request(proxyPort, 'GET', '/admin/api/status')).body);
+  pass('Completed SSE response resets provider failure health', afterSuccess.providers.find(p => p.name === 'responses').failures === 0);
+  const failuresBeforeCancel = afterSuccess.providers.find(p => p.name === 'responses').failures;
+  const statsBeforeCancel = JSON.parse((await request(proxyPort, 'GET', '/admin/api/stats?range=today')).body);
+  const providerReqsBeforeCancel = statsBeforeCancel.byProvider.responses ? statsBeforeCancel.byProvider.responses.reqs : 0;
+  const clientReqsBeforeCancel = statsBeforeCancel.clientReqs;
+  const cancelledStatus = await requestAndCancelAfterData(proxyPort, '/v1/chat/completions', auth, { model: 'resp-model', messages: [{ role: 'user', content: 'CANCEL' }], stream: true });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const afterCancel = JSON.parse((await request(proxyPort, 'GET', '/admin/api/status')).body);
+  const statsAfterCancel = JSON.parse((await request(proxyPort, 'GET', '/admin/api/stats?range=today')).body);
+  pass('Client cancellation is recorded neutrally without a provider failure or failed request', cancelledStatus === 200 && afterCancel.providers.find(p => p.name === 'responses').failures === failuresBeforeCancel && (statsAfterCancel.byProvider.responses ? statsAfterCancel.byProvider.responses.reqs : 0) === providerReqsBeforeCancel + 1 && statsAfterCancel.byProvider.responses.fail === (statsBeforeCancel.byProvider.responses ? statsBeforeCancel.byProvider.responses.fail : 0) + 1 && statsAfterCancel.clientReqs === clientReqsBeforeCancel);
+  const rawFailed = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'resp-model', input: 'RAW_FAIL', stream: true });
+  const afterRawFail = JSON.parse((await request(proxyPort, 'GET', '/admin/api/status')).body);
+  pass('Native Responses raw failed terminal increments provider failure health', rawFailed.status === 200 && rawFailed.body.includes('event: response.failed') && afterRawFail.providers.find(p => p.name === 'responses').failures > 0);
+  const rawSuccess = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'resp-model', input: 'raw restore', stream: true });
+  const afterRawSuccess = JSON.parse((await request(proxyPort, 'GET', '/admin/api/status')).body);
+  pass('Native Responses raw completed terminal resets provider failure health', rawSuccess.status === 200 && rawSuccess.body.includes('event: response.completed') && afterRawSuccess.providers.find(p => p.name === 'responses').failures === 0);
 
   const droppedResponses = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'resp-model', input: 'DROP', stream: true });
   pass('Native Responses closes on upstream disconnect with an error event', droppedResponses.status === 200 && droppedResponses.body.includes('partial') && droppedResponses.body.includes('event: error'));
@@ -261,6 +387,21 @@ async function main() {
 
   const unsupported = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'chat-model', input: 'hello', stream: true });
   pass('Chat-only provider rejects Responses endpoint with clear 400', unsupported.status === 400 && unsupported.body.includes('只支持 Chat Completions'));
+
+  fs.writeFileSync(path.join(fixture, 'providers.json'), JSON.stringify([{ name: 'broken', baseUrl: 'http://127.0.0.1', key: 'x' }], null, 2));
+  await new Promise(resolve => setTimeout(resolve, 3200));
+  const afterBadReload = await request(proxyPort, 'GET', '/v1/models', { Authorization: 'Bearer test-key' });
+  pass('Invalid provider hot reload leaves previous runtime configuration active', afterBadReload.status === 200 && JSON.parse(afterBadReload.body).data.some(m => m.id === 'resp-model') && childOutput.includes('热加载失败'));
+  fs.writeFileSync(path.join(fixture, 'providers.json'), JSON.stringify(fixtureProviders, null, 2));
+  await new Promise(resolve => setTimeout(resolve, 3200));
+
+  const beforeRename = JSON.parse((await request(proxyPort, 'GET', '/admin/api/providers')).body);
+  const renamedList = beforeRename.list.map(p => p.name === 'chat' ? { ...p, name: 'chat-renamed' } : p);
+  const renameResult = await request(proxyPort, 'PUT', '/admin/api/providers', { 'Content-Type': 'application/json' }, { mtime: beforeRename.mtime, list: renamedList, renames: [{ from: 'chat', to: 'chat-renamed' }] });
+  await new Promise(resolve => setTimeout(resolve, 4000));
+  const renamedSettings = JSON.parse((await request(proxyPort, 'GET', '/admin/api/settings')).body);
+  const renamedStatus = JSON.parse((await request(proxyPort, 'GET', '/admin/api/status')).body);
+  pass('Provider rename preserves config and updates routing priority', renameResult.status === 200 && renamedSettings.priority.includes('chat-renamed') && !renamedSettings.priority.includes('chat') && renamedStatus.providers.some(p => p.name === 'chat-renamed'));
 
   const exceptions = childOutput.match(/未捕获的(?:同步异常|Promise rejection)/g) || [];
   pass('Proxy integration run has no uncaught errors', exceptions.length === 0);
