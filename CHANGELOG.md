@@ -2,6 +2,90 @@
 
 本文件记录 One-Relay 的重要变更，最新在前。更详细的设计说明见 [docs/DESIGN.md](docs/DESIGN.md)。
 
+## 2026-12-26
+
+### 三次复查：response_format 旁路泄漏、strict 误设 true、output 顺序、total_tokens
+
+- **① Anthropic→Responses 泄漏 `response_format`（实测 400）**：`anthropicRequestToChat` 把 `output_config.format` 映射成 `response_format`（给 Chat 用的），但 `sanitizeResponsesBody` 开头也调它，导致 `response_format` 跟着进了 Responses 上游（100 站 `400 Unsupported parameter: response_format`）。修法：`sanitizeResponsesBody` 的 Anthropic 分支同样剥 `CHAT_ONLY_FIELDS`（`text.format` 已单独生成，不依赖它）。
+- **② `strict` 默认被写成 true**：`strict: x !== false` 在客户端未写时给了 `true`，而 `strict:true` 要求 schema 带 `additionalProperties:false` + 全属性 `required`，多数客户端 schema 不满足 → 上游 400。改为 `strict === true`（只透传客户端明确写的 true）。
+- **③ `output_index` 与 `output` 数组顺序错位**：工具先于文本到达时，事件里 `[0]=function_call [1]=message`，而 `completed.output` 固定先 message 后 function_call。改为按 `outputIndex` 排序。
+- **④ `total_tokens` 恒为 0**：上游 Chat 流常只发 `prompt_tokens/completion_tokens`，`u.total_tokens || 0` 得到 0。改为 `u.total_tokens || (input + output)`。
+- 测试：单测 **289 通过**（新增 4 条）、集成 **64 通过**。
+
+### 二次复查：补齐 6 处字段映射缺口
+
+- **`parallel_tool_calls` 三处映射**：`sanitizeBody` 白名单补 `parallel_tool_calls`（Chat→Chat、Responses→Chat 不再丢）；`anthropicRequestToChat` 与 `sanitizeResponsesBody` 把 Anthropic 的 `tool_choice.disable_parallel_tool_use: true` 映射为 `parallel_tool_calls: false`；`CHAT_ONLY_FIELDS` 移除 `parallel_tool_calls`（Responses 客户端 → Responses 站不再误剥）。
+- **结构化输出映射**：`anthropicRequestToChat` 把 `output_config.format` 映射为 Chat `response_format`；`sanitizeResponsesBody` 把 Chat `response_format` 与 Anthropic `output_config.format` 映射为 Responses `text.format`（`json_schema` / `json_object`）。
+- **`type:"message"` 缺 role 的 input item**：按 user 处理，不再被丢弃。
+- 测试：单测 **285 通过**（新增 9 条）、集成 **64 通过**。
+
+### 审计修复：Responses 桥断流挂死、completed 空内容、tool_result 顺序等 8 处
+
+- **#1 断流挂死**：Responses 客户端 → Chat 上游，上游中途 `destroy()` 走 `close` 不走 `end`，`transformChatToResponses` 只监听 `end` → 客户端永久挂住。补 `stream.on('close')` 收尾 + `stream.on('error')` 发 error 帧并关闭。
+- **#2 completed 内容为空**：`transformChatToResponses` 的 `finalize` 把 message item 的 text 写死 `''`、`response.completed.response.output` 写死 `[]`。改为累积真实文本/工具调用，`output_item.done` 与 `response.completed.output` 都带完整内容；`finish_reason=length` 时 `status=incomplete` + `incomplete_details.reason=max_output_tokens`。
+- **#3 id 不一致**：`response.created` 与 `response.completed` 各自生成 id → 统一为同一个 `respId`。
+- **#4 tool_result 图片打断 tool 顺序**：一条 user 消息里多个 tool_result、其中一个带图时，图片 user 消息插在 tool 之间。改为先推完所有 `role:"tool"`，图片统一放到最后一条 user 消息。
+- **#5 H2 兜底被工具增量误判**：`sawDelta` 文本/工具共用 → 拆成 `sawTextDelta` / `sawToolDelta`，只发工具增量时文本仍从 `response.completed.output` 兜底。
+- **#6 developer/system 角色被丢**：`responsesInputToChat` 只认 user/assistant → 补 system/developer → system。
+- **#7 reasoning.effort / text.format 被丢**：`responsesInputToChat` 补 `reasoning.effort`→`reasoning_effort`（夹到 low/medium/high）、`text.format`→`response_format`。
+- **#8 function_call_output.output 数组被 JSON.stringify**：改为数组拼纯文本。
+- **#9 死代码**：删 `chatToolState`、`reqStart`。
+- **#10 其他协议客户端夹带 Anthropic 字段**：`sanitizeResponsesBody` 的 Anthropic 字段剥离不再限定 `clientProtocol === 'anthropic'`（100 站实测 `400 Unsupported parameter: output_config`）。
+- 测试：单测 **276 通过**（新增 9 条）、集成 **64 通过**（新增 5 条：断流不挂死、completed/output_item 有内容且 id 一致、length→incomplete、H2 工具增量下文本不丢）。
+
+### Phase 2：补齐 Responses 客户端 → Chat 上游链路 + 兜底修复
+
+- **B9** Responses 客户端（`/v1/responses`）→ Chat 上游：新增 `responsesInputToChat`（input 字符串/数组、`instructions`→system、`function_call`/`function_call_output` 历史、扁平工具定义→Chat function、`max_output_tokens`→`max_tokens`）与非流式 `chatCompletionToResponses`、流式 `transformChatToResponses`（`response.created` → `output_item.added` → `output_text.delta` / `function_call_arguments.delta` → `output_item.done` → `response.completed`；路径改写为 `/v1/chat/completions`）。
+- **H7** `previous_response_id` 无法映射全量历史 → 明确 400。
+- **H2** Responses 上游只发 `response.completed`（带完整 output）不发增量 delta 时，从 `response.output` 兜底解析文本/工具调用/reasoning。
+- **B8** Chat 客户端 → Responses 站：新增 `CHAT_ONLY_FIELDS`（`response_format`/`presence_penalty`/`seed`/`logprobs`…），不再泄漏给 Responses 上游。
+- 测试：单测 **267 通过**（新增 CHAT_ONLY_FIELDS 4 条）、集成 **59 通过**（原「Chat-only 拒绝 Responses」断言替换为 B9 全链路 5 条：流式/非流式/工具/多轮 history/previous_response_id 400）。
+
+### Phase 1：协议转换层抽离为 protocol.js + 诊断基础设施
+
+- 新建 **protocol.js**（纯函数、零依赖、无 I/O）：把 `sanitizeBody / sanitizeResponsesBody / anthropicRequestToChat / anthropicMessagesToChatMessages / chatMessagesToResponsesInput / createSseParser / anthropicMessageFromChat / anthropicError / responsesUsageToAnthropic / fixMessage / fixTool / estimateAnthropicTokens / parseResponsesUsageFromTail / isValidCompletion` 等全部迁入，`router.js` 改为 `require('./protocol')`。
+- **请求级追踪**：每个 `/v1/*` 请求生成 `req_<6位hex>`，响应头返回 `X-Request-Id`；日志行统一带 `[req_…]`；`traceId` 取客户端 `traceparent` 或随机生成。
+- **客户端识别 `classifyClient`**：按 `User-Agent` / `X-Claude-Code-Session-Id` / `X-Client-Name` / Origin 判定为 `claude-cli`（带版本与 sessionId）、`claude-desktop`、`zcode`、`openai-sdk`、`curl`、`postman`、`python-requests`、`okhttp`、`browser`、`anthropic-format-client`、`unknown`；UA 截断 100 字符，不抛错。
+- **调用详情**：`reqHistory` 条目新增 `id / traceId / client / clientProtocol / upstreamProtocol / realModel / ttft / upstreamMs / turns / codeSource / upstreamCode / finish / convert{in,out,stripped,tools,toolRenamed,systemBlocks} / error / perTokenMs / inTok / outTok / cachedTok`。
+- 面板「最近请求」新增「客户端」列（`Claude Code 2.1.346 · sess_xxx` 这类展示）；失败条目 hover 显示 error。
+- 打包/测试脚手架同步：`make-release.ps1` 文件清单、pre-commit 语法检查、`tests/integration.js` fixture 复制、`tests/run-tests.js` 合并 protocol.js 源码供 extractFn。
+- 测试：单测 **263 通过**（新增 `classify-client` 13 条）、集成 **55 通过**（新增 X-Request-Id + 调用详情 2 条）。真实冒烟：模拟 Claude Code 头请求 → 200，`X-Request-Id: req_522326`，历史记录含 client/session/turns/convert/ttft/upstreamMs。
+
+### Phase 0：协议转换线上 bug 修复（Anthropic ↔ Chat / Responses）
+
+- **B1** Chat→Anthropic 流式：`ev.usage` 命中就 `return`，同 chunk 的 `choices`（内容/`finish_reason`）被吞。改为先提 usage 再继续处理 choices。
+- **H1** 产出过 tool_call 时 `stop_reason` 一律 `tool_use`（不少站 `tool_calls` 仍返回 `finish_reason=stop`，否则 Claude Code 不执行工具）。非流式 `anthropicMessageFromChat` 同步修。
+- **B2/B3** Anthropic 专属字段剥离：`ANTHROPIC_ONLY_FIELDS` 补 `safeguards/diagnostics/inference_geo/speed/user_profile_id/workspace_id`；Responses 分支同样剥离（此前会原样透传给 gtp/100 导致 400 风险）；新增「未识别字段（仅名字）」日志。
+- **B4** `tool_result`：保留 `is_error` 标记；带图片块的结果不再丢（转成后续 user 消息的 `image_url`）。
+- **H4** `tool_result` + text 混在一条 user 消息时：先输出 `role:"tool"` 消息，文本合并到后续 user 消息（满足 Chat 的 tool 消息必须紧跟 `tool_calls` 要求）。
+- **H3** 用量换算不重复计费：`input_tokens = prompt_tokens - cached_tokens`（下限 0），缓存单列 `cache_read_input_tokens`。流式/非流式一致。
+- **B6** `max_tokens:0`（Anthropic 预热缓存语义）转 1，不再被改成 8192；>32768 不再静默截断。
+- **B7** 支持 Claude Code 新版 `thinking:{"type":"adaptive"}` + `output_config.effort`：→ Responses `reasoning.effort`（low..max），→ Chat `reasoning_effort`（夹到 low/medium/high）。
+- 测试：单测 **250 通过**、集成 **53 通过**（新增 3 条：usage+choices 同 chunk、finish_reason=stop 仍判 tool_use、Responses 站剥离 Anthropic 字段）。
+- 真实冒烟：Claude Code 全字段请求 → 代理 → 魔搭2 返回 200 SSE。gtp/100 46s 响应头超时（站点本身慢，非字段问题）。
+
+## 2026-12-24
+
+### `/v1/messages/count_tokens` 改为本地估算，不再转发上游
+
+- 现象：Claude 客户端每次统计上下文 token 都会发 `POST /v1/messages/count_tokens`（一开大项目成批发）。旧代码只认精确的 `/v1/messages`，该路径落进默认分支：
+  - Chat 站：`upstreamPath = reqPath` 原样转发到 `api-inference.modelscope.cn/v1/messages/count_tokens`（不存在的路径）→ 19 个并发全 422/503，还把好站失败计数推高。
+  - Responses 站：被改写成 `/v1/responses` → **每次数 token 变成一次完整生成**（44KB/134KB 输入真发上去），45s 响应头超时成片 502，把站点推到 5xx 熔断冷却 3 分钟。
+- 修复：入口识别 `^/v1/(messages|input_messages)/count_tokens$`，用 `estimateAnthropicTokens()` 本地估算后直接返回 `{"input_tokens": N}`，零上游调用。口径：CJK/全角 ≈1 token/字，其余 ≈4 字符/token，工具定义按 JSON 文本计，图片/文档给固定份量，另加每条消息 4 token + 8 基础开销。该请求不计入客户端请求统计，也不进「最近请求」历史。
+- 测试：新增 `count-tokens-estimate` 单测组（空文本/中英混排/工具/大 tool_result）+ 1 条集成断言（本地返回 200 且 mock 上游零命中）。全套 **236 项单元 + 50 项集成**通过。
+- 实测：重启后 `POST /v1/messages/count_tokens` → `200 / 1.9ms / {"input_tokens":115}`，日志 `📊 /v1/messages/count_tokens 本地估算 input_tokens≈115（不转发上游）`，之后无上游分派行。
+
+### 故障转移分级：瞬时故障先同站重试，请求体错误不再换站
+
+- 现象：站还没死就已经跳走。旧逻辑对 `400/401/402/403/404/429/5xx` 一律换站，且每个站只有一次机会；一次 socket hang up、一次上游偶发 502 都会立刻跳到下一个站。
+- 修复：
+  - 新增 `classifyFailure(statusCode, body)`：`429/401/402/403/404` → 换站；`5xx` → **同站重试**；`400/413/422` 等请求体类错误 → **不换站**直接回客户端（换站只会把同一个错误重放一遍），仅当响应体含 `model not found / does not support / unavailable` 等关键词时才换站。
+  - 新增 `classifyNetworkError(err)`：`ENOTFOUND/ECONNREFUSED`、45s 响应头超时 → 换站；`ECONNRESET/socket hang up/ETIMEDOUT` → 同站重试。
+  - 请求循环由 `for (const cand of sendable)` 改为候选队列 `stationQueue`：瞬时故障把同一站 `unshift` 回队首重试（`SAME_STATION_RETRY_MAX=1`，间隔 1s），用尽才换站。
+  - 瞬时故障重试成功 → 不计失败（`markProviderSuccess` 清零）；重试用尽才 `markProviderFailed` / `markProvider5xx`。避免一次抖动把健康站隔离 5 分钟、把「模型×站」摘除 10 分钟。
+- 测试：新增 `failure-class` 单测组（18 条断言）+ 2 条集成断言（哨兵 `FLAKY_503` 先 503 后 200，验证同站重试成功且不计站点失败）。全套 **227 项单元 + 49 项集成**通过；重启后 `/v1/models` 200、Anthropic `/v1/messages` 带工具请求 200（`tool_use` 正常返回）。
+- 未做（后续可选）：同站重试对已在生成中的流不生效（字节已发出，无法重放）；换站后静默期/粘性路由仍未实现。
+
 ## 2026-12-20
 
 ### 修复「限流停用(0点恢复)」从未真正生效

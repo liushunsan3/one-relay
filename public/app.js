@@ -1751,10 +1751,19 @@ async function refreshStats() {
     $('#statsProviderTable').innerHTML = statsTable(s.byProvider);
     $('#statsModelTable').innerHTML = statsTable(s.byModel);
     const rate = s.clientReqs ? Math.round(s.clientOk / s.clientReqs * 100) : 0;
-    const hist = (s.history || []).map(h => `<tr>
+    const clientLabel = (c) => {
+      if (!c || !c.name) return '—';
+      const map = { 'claude-cli': 'Claude Code', 'claude-desktop': 'Claude Desktop', 'zcode': 'ZCode', 'openai-sdk': 'OpenAI SDK', 'anthropic-format-client': 'Anthropic 客户端' };
+      const base = map[c.name] || c.name;
+      let s = c.version ? base + ' ' + c.version : base;
+      if (c.sessionId) s += ' · ' + String(c.sessionId).slice(0, 8);
+      return s;
+    };
+    const hist = (s.history || []).map(h => `<tr title="${escapeHtml(h.error || '')}">
       <td>${escapeHtml(fmtClock(h.t))}</td><td class="mono">${escapeHtml(h.model)}</td><td>${escapeHtml(h.provider)}</td>
+      <td>${escapeHtml(clientLabel(h.client))}</td>
       <td>${escapeHtml(h.ms)}ms</td><td title="${h.out ? '输出 ' + escapeHtml(h.out) + ' tokens' : '上游未返回 usage，无法计算'}">${h.tps != null ? escapeHtml(h.tps.toFixed(1)) + ' t/s' : '—'}</td><td>${escapeHtml(h.code)}</td><td>${h.ok ? '✅' : '❌'}</td><td>${h.stream ? '流式' : ''}</td></tr>`).join('');
-    $('#historyTable').innerHTML = `<thead><tr><th>时间</th><th>模型</th><th>站点</th><th>耗时</th><th>速度</th><th>状态码</th><th>结果</th><th>方式</th></tr></thead>
+    $('#historyTable').innerHTML = `<thead><tr><th>时间</th><th>模型</th><th>站点</th><th>客户端</th><th>耗时</th><th>速度</th><th>状态码</th><th>结果</th><th>方式</th></tr></thead>
       <tbody>${hist || '<tr><td class="hint">暂无请求记录</td></tr>'}</tbody>`;
   } catch (e) {}
 }

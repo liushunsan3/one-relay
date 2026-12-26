@@ -14,6 +14,7 @@ let mockPort;
 let proxyPort;
 let childOutput = '';
 const received = [];
+let flakyHits = 0;
 
 function pass(label, condition) {
   assert.ok(condition, label);
@@ -91,6 +92,17 @@ function handleResponses(req, res, body) {
       + frame('response.completed', responseCompleted(''));
     return sendBytesSplit(res, wire);
   }
+  // H2 回归：上游发了工具增量、但正文只在 response.completed.output 里
+  if (JSON.stringify(body.input).includes('TOOL_PLUS_TEXT_IN_COMPLETED')) {
+    const item = { type: 'function_call', id: 'fc_mock2', call_id: 'call_mock2', name: 'lookup', arguments: '{"q":"y"}' };
+    const completed = responseCompleted('FALLBACK TEXT');
+    completed.response.output.push(item);
+    const wire = frame('response.output_item.added', { type: 'response.output_item.added', item })
+      + frame('response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', item_id: item.id, delta: '{"q":"y"}' })
+      + frame('response.output_item.done', { type: 'response.output_item.done', item })
+      + frame('response.completed', completed);
+    return sendBytesSplit(res, wire);
+  }
   if (Array.isArray(body.input) && body.input.some(x => x && x.type === 'function_call_output')) {
     return sendBytesSplit(res, frame('response.output_text.delta', { type: 'response.output_text.delta', delta: 'Tool result received.' }, false) + frame('response.completed', responseCompleted('Tool result received.')));
   }
@@ -105,6 +117,16 @@ function handleChat(req, res, body) {
   assert.strictEqual(req.headers.authorization, 'Bearer up-chat');
   received.push({ path: req.url, body });
   const isTool = JSON.stringify(body.messages).includes('CALL_TOOL') && body.tools && body.tools.length;
+  // 瞬时 5xx 哨兵：第一次 503，第二次 200——用来验证「同站重试」而不是立刻换站
+  if (JSON.stringify(body.messages).includes('FLAKY_503')) {
+    flakyHits++;
+    if (flakyHits === 1) {
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: { message: 'mock transient 503' } }));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify({ id: 'chat_mock', object: 'chat.completion', model: 'chat-model', choices: [{ index: 0, message: { role: 'assistant', content: 'recovered after retry' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 } }));
+  }
   res.writeHead(200, { 'Content-Type': body.stream ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8' });
   if (!body.stream) {
     return res.end(JSON.stringify({ id: 'chat_mock', object: 'chat.completion', model: 'chat-model', choices: [{ index: 0, message: { role: 'assistant', content: 'Chat JSON' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9 } }));
@@ -118,6 +140,33 @@ function handleChat(req, res, body) {
     return sendBytesSplit(res,
       `data: ${JSON.stringify({ id: 'chat_mock', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_chat', type: 'function', function: { name: body.tools[0].name, arguments: '{"q":"x"}' } }] }, finish_reason: null }] })}\n\n`
       + `data: ${JSON.stringify({ id: 'chat_mock', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`
+      + 'data: [DONE]\n\n');
+  }
+  // 哨兵：usage 与 choices（含内容和 finish_reason）在同一个 chunk 里（B1 回归）
+  if (JSON.stringify(body.messages).includes('USAGE_WITH_CHOICE')) {
+    return sendBytesSplit(res,
+      `data: ${JSON.stringify({ id: 'chat_mock', choices: [{ index: 0, delta: { role: 'assistant', content: 'same ' }, finish_reason: null }] })}\n\n`
+      + `data: ${JSON.stringify({ id: 'chat_mock', choices: [{ index: 0, delta: { content: 'chunk' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 } })}\n\n`
+      + 'data: [DONE]\n\n');
+  }
+  // 哨兵：tool_calls 但 finish_reason=stop（H1 回归）
+  if (JSON.stringify(body.messages).includes('TOOL_STOP')) {
+    return sendBytesSplit(res,
+      `data: ${JSON.stringify({ id: 'chat_mock', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_s', type: 'function', function: { name: 't', arguments: '{"q":1}' } }] }, finish_reason: null }] })}\n\n`
+      + `data: ${JSON.stringify({ id: 'chat_mock', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`
+      + 'data: [DONE]\n\n');
+  }
+  // 哨兵：上游发 delta 后直接断流（#1 Responses 客户端不应挂死）
+  if (JSON.stringify(body.messages).includes('DROP_AFTER_DELTA')) {
+    res.write(`data: ${JSON.stringify({ id: 'chat_mock', choices: [{ index: 0, delta: { role: 'assistant', content: 'partial' }, finish_reason: null }] })}\n\n`);
+    setTimeout(() => res.destroy(), 5);
+    return;
+  }
+  // 哨兵：finish_reason=length（#2 incomplete_details）
+  if (JSON.stringify(body.messages).includes('FINISH_LENGTH')) {
+    return sendBytesSplit(res,
+      `data: ${JSON.stringify({ id: 'chat_mock', choices: [{ index: 0, delta: { role: 'assistant', content: 'cut' }, finish_reason: null }] })}\n\n`
+      + `data: ${JSON.stringify({ id: 'chat_mock', choices: [{ index: 0, delta: {}, finish_reason: 'length' }] })}\n\n`
       + 'data: [DONE]\n\n');
   }
   sendBytesSplit(res,
@@ -251,6 +300,7 @@ async function main() {
   proxyPort = await getPort(portReservation);
   await closeServer(portReservation);
   fs.copyFileSync(routerSource, path.join(fixture, 'router.js'));
+  fs.copyFileSync(path.join(__dirname, '..', 'protocol.js'), path.join(fixture, 'protocol.js'));
   fs.mkdirSync(path.join(fixture, 'public'));
   const fixtureProviders = [
     { name: 'responses', baseUrl: `http://127.0.0.1:${mockPort}/v1`, key: 'up-resp', models: ['resp-model'], aliases: {}, api: 'responses', enabled: true },
@@ -385,8 +435,83 @@ async function main() {
   const claudeUnauthorized = await request(proxyPort, 'POST', '/v1/messages', { 'x-api-key': 'wrong', 'Content-Type': 'application/json' }, { model: 'resp-model', messages: [] });
   pass('Anthropic unauthorized response uses Anthropic error schema', claudeUnauthorized.status === 401 && JSON.parse(claudeUnauthorized.body).type === 'error' && JSON.parse(claudeUnauthorized.body).error.type === 'authentication_error');
 
-  const unsupported = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'chat-model', input: 'hello', stream: true });
-  pass('Chat-only provider rejects Responses endpoint with clear 400', unsupported.status === 400 && unsupported.body.includes('只支持 Chat Completions'));
+  // Phase 0 回归：usage 与 choices 同 chunk（B1）——内容和 stop_reason 都不能丢
+  const sameChunk = await request(proxyPort, 'POST', '/v1/messages', claudeAuth, { model: 'chat-model', max_tokens: 32, stream: true, messages: [{ role: 'user', content: 'USAGE_WITH_CHOICE' }] });
+  pass('Anthropic stream keeps content when usage shares the same chunk', sameChunk.status === 200 && sameChunk.body.includes('same ') && sameChunk.body.includes('chunk') && sameChunk.body.includes('"output_tokens":3'));
+  // H1：tool_calls 但 finish_reason=stop → stop_reason 必须是 tool_use
+  const toolStop = await request(proxyPort, 'POST', '/v1/messages', claudeAuth, { model: 'chat-model', max_tokens: 32, stream: true, messages: [{ role: 'user', content: 'TOOL_STOP' }] });
+  pass('Anthropic stream stops with tool_use even when upstream finish_reason is stop', toolStop.status === 200 && toolStop.body.includes('"stop_reason":"tool_use"'));
+  // B2：Anthropic 专属字段不得泄漏到 Responses 站
+  await request(proxyPort, 'POST', '/v1/messages', claudeAuth, { model: 'resp-model', max_tokens: 32, stream: true, safeguards: 'x', output_config: { effort: 'max' }, betas: ['b'], top_k: 5, thinking: { type: 'adaptive' }, messages: [{ role: 'user', content: 'hello' }] });
+  const leakReq = received.findLast(x => x.path === '/v1/responses');
+  pass('Anthropic-only fields are stripped for Responses providers', leakReq && leakReq.body.safeguards === undefined && leakReq.body.output_config === undefined && leakReq.body.betas === undefined && leakReq.body.top_k === undefined && leakReq.body.thinking === undefined && leakReq.body.reasoning && leakReq.body.reasoning.effort === 'max');
+
+  // Phase 2 / B9：Responses 客户端 → Chat 上游全链路（流式/非流式/工具往返/多轮 history）
+  const respToChatStream = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'chat-model', input: 'hello', stream: true });
+  pass('Responses client → Chat provider streams converted events', respToChatStream.status === 200 && respToChatStream.headers['content-type'].includes('text/event-stream') && respToChatStream.body.includes('event: response.created') && respToChatStream.body.includes('response.output_text.delta') && respToChatStream.body.includes('event: response.completed'));
+  const respToChatJson = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'chat-model', input: 'hello', stream: false });
+  const respJson = (() => { try { return JSON.parse(respToChatJson.body); } catch (e) { return null; } })();
+  pass('Responses client → Chat provider non-stream returns Responses JSON', respToChatJson.status === 200 && respJson && respJson.object === 'response' && respJson.output && respJson.output[0] && respJson.output[0].type === 'message' && respJson.output[0].content[0].text === 'Chat JSON');
+  // Responses 工具定义 / tool_choice / 历史 function_call + function_call_output → Chat 上游
+  const respTool = await request(proxyPort, 'POST', '/v1/responses', auth, {
+    model: 'chat-model', input: 'CALL_TOOL', stream: true,
+    tools: [{ type: 'function', name: 'lookup', description: 'd', parameters: { type: 'object' } }],
+  });
+  const respToolReq = received.findLast(x => x.path === '/v1/chat/completions' && x.body.tools && x.body.tools[0] && x.body.tools[0].function && x.body.tools[0].function.name === 'lookup');
+  pass('Responses client tools reach Chat upstream in Chat format', respTool.status === 200 && !!respToolReq && respTool.body.includes('function_call') && respTool.body.includes('event: response.completed'));
+  const respHistory = await request(proxyPort, 'POST', '/v1/responses', auth, {
+    model: 'chat-model', stream: false,
+    input: [
+      { role: 'user', content: 'find it' },
+      { type: 'function_call', call_id: 'call_1', name: 'lookup', arguments: '{"q":"x"}' },
+      { type: 'function_call_output', call_id: 'call_1', output: 'found' },
+    ],
+  });
+  const respHistReq = received.findLast(x => x.path === '/v1/chat/completions' && Array.isArray(x.body.messages) && x.body.messages.some(m => m.role === 'tool' && m.tool_call_id === 'call_1' && m.content === 'found') && x.body.messages.some(m => m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls[0].id === 'call_1'));
+  pass('Responses client history (function_call / function_call_output) maps to Chat messages', respHistory.status === 200 && !!respHistReq);
+  const prevResp = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'chat-model', input: 'hi', stream: false, previous_response_id: 'resp_old' });
+  pass('previous_response_id returns explicit 400', prevResp.status === 400 && prevResp.body.includes('previous_response_id'));
+  // 审计回归 #1：上游 delta 后断流，Responses 客户端必须收到收尾/错误而不是永久挂住
+  const dropResp = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'chat-model', input: 'DROP_AFTER_DELTA', stream: true });
+  pass('Responses client does not hang when Chat upstream drops mid-stream', dropResp.status === 200 && dropResp.body.includes('partial') && (dropResp.body.includes('event: response.completed') || dropResp.body.includes('event: error')));
+  // 审计回归 #2/#3：completed/done 带完整文本与 output，且 id 一致
+  const fullResp = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'chat-model', input: 'hello', stream: true });
+  const createdEv = fullResp.body.match(/event: response\.created\ndata: (\{.*\})/);
+  const completedEv = fullResp.body.match(/event: response\.completed\ndata: (\{.*\})/);
+  const doneEv = fullResp.body.match(/event: response\.output_item\.done\ndata: (\{.*\})/);
+  let createdJson = null, completedJson = null, doneJson = null;
+  try { createdJson = createdEv && JSON.parse(createdEv[1]); completedJson = completedEv && JSON.parse(completedEv[1]); doneJson = doneEv && JSON.parse(doneEv[1]); } catch (e) {}
+  pass('Responses stream response.completed carries full output text', !!completedJson && Array.isArray(completedJson.response.output) && completedJson.response.output.some(i => i.type === 'message' && i.content[0].text.includes('Chat ')));
+  pass('Responses stream output_item.done carries text and ids match', !!doneJson && doneJson.item.content[0].text.includes('Chat ') && !!createdJson && createdJson.response.id === completedJson.response.id);
+  // 审计回归 #2：finish_reason=length → incomplete + incomplete_details
+  const lenResp = await request(proxyPort, 'POST', '/v1/responses', auth, { model: 'chat-model', input: 'FINISH_LENGTH', stream: true });
+  const lenCompleted = lenResp.body.match(/event: response\.completed\ndata: (\{.*\})/);
+  let lenJson = null;
+  try { lenJson = lenCompleted && JSON.parse(lenCompleted[1]); } catch (e) {}
+  pass('Responses stream marks length-truncated output incomplete', !!lenJson && lenJson.response.status === 'incomplete' && lenJson.response.incomplete_details && lenJson.response.incomplete_details.reason === 'max_output_tokens');
+  // 审计回归 #5：H2 兜底——发了工具增量、正文只在 completed.output 里，文本不能丢
+  const h2Resp = await request(proxyPort, 'POST', '/v1/messages', claudeAuth, { model: 'resp-model', max_tokens: 64, stream: true, input: 'TOOL_PLUS_TEXT_IN_COMPLETED', messages: [{ role: 'user', content: 'TOOL_PLUS_TEXT_IN_COMPLETED' }] });
+  pass('H2 fallback still emits text when tool deltas were seen', h2Resp.status === 200 && h2Resp.body.includes('FALLBACK TEXT') && h2Resp.body.includes('tool_use'));
+
+  // count_tokens：本地估算返回，绝不转发上游（旧行为会 422 或变一次完整生成）
+  const ctBefore = received.length;
+  const countTokens = await request(proxyPort, 'POST', '/v1/messages/count_tokens', { 'x-api-key': 'test-key', 'Content-Type': 'application/json' }, { model: 'chat-model', messages: [{ role: 'user', content: '你好 world' }] });
+  pass('count_tokens is estimated locally without an upstream call', countTokens.status === 200 && JSON.parse(countTokens.body).input_tokens > 0 && received.length === ctBefore);
+
+  // Phase 1 诊断：X-Request-Id 响应头 + 请求历史里的客户端识别与调用详情字段
+  const ccHeaders = { 'x-api-key': 'test-key', 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json', 'User-Agent': 'claude-cli/2.1.346 (external)', 'X-Claude-Code-Session-Id': 'sess_diag_1' };
+  const diagReq = await request(proxyPort, 'POST', '/v1/messages', ccHeaders, { model: 'chat-model', max_tokens: 32, stream: true, messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' }, { role: 'user', content: 'again' }] });
+  const diagStats = JSON.parse((await request(proxyPort, 'GET', '/admin/api/stats')).body);
+  const diagHist = diagStats.history.find(h => h.id === diagReq.headers['x-request-id']);
+  pass('Response carries X-Request-Id', /^req_[0-9a-f]+$/.test(diagReq.headers['x-request-id'] || ''));
+  pass('Request history records client identity and call detail', !!diagHist && diagHist.client && diagHist.client.name === 'claude-cli' && diagHist.client.version === '2.1.346' && diagHist.client.sessionId === 'sess_diag_1' && diagHist.clientProtocol === 'anthropic' && diagHist.upstreamProtocol === 'chat' && diagHist.turns === 2 && diagHist.convert && diagHist.convert.in === 'anthropic' && diagHist.convert.out === 'chat' && typeof diagHist.upstreamMs === 'number' && diagHist.ttft != null && diagHist.finish === 'end_turn');
+
+  // 瞬时 5xx：先同站重试一次，不立刻换站、也不计站点失败
+  const flakyBefore = JSON.parse((await request(proxyPort, 'GET', '/admin/api/status')).body).providers.find(p => p.name === 'chat').failures;
+  const flakyRes = await request(proxyPort, 'POST', '/v1/chat/completions', auth, { model: 'chat-model', messages: [{ role: 'user', content: 'FLAKY_503' }] });
+  const flakyAfter = JSON.parse((await request(proxyPort, 'GET', '/admin/api/status')).body).providers.find(p => p.name === 'chat').failures;
+  pass('Transient 5xx retries the same station and recovers', flakyRes.status === 200 && flakyRes.body.includes('recovered after retry') && flakyHits === 2);
+  pass('Transient 5xx retry does not count as a provider failure', flakyAfter === flakyBefore);
 
   fs.writeFileSync(path.join(fixture, 'providers.json'), JSON.stringify([{ name: 'broken', baseUrl: 'http://127.0.0.1', key: 'x' }], null, 2));
   await new Promise(resolve => setTimeout(resolve, 3200));

@@ -1,4 +1,4 @@
-# One-Relay 发布包构建（白名单复制，绝不含 key 与个人数据）
+﻿# One-Relay 发布包构建（白名单复制，绝不含 key 与个人数据）
 [CmdletBinding()]
 param([string]$OutputDirectory)
 
@@ -25,7 +25,7 @@ for ($ancestor = $dist; $ancestor; $ancestor = Split-Path -Parent $ancestor) {
 }
 
 $files = @(
-  'router.js', 'supervisor.js', 'tray.ps1', 'start-hidden.vbs', 'icon.ico',
+  'router.js', 'protocol.js', 'supervisor.js', 'tray.ps1', 'start-hidden.vbs', 'icon.ico',
   'README.md', 'LICENSE', 'providers.example.json',
   '使用说明.md',
   '启动路由代理.bat', '平滑重启.bat', '设为开机自启.bat'

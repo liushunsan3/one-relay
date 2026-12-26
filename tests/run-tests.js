@@ -9,7 +9,8 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
-const routerSrc = fs.readFileSync(path.join(ROOT, 'router.js'), 'utf8');
+// 协议转换函数已迁到 protocol.js（纯函数模块）；合并两份源码供 extractFn 查找（router.js 里已无重复定义）
+const routerSrc = fs.readFileSync(path.join(ROOT, 'router.js'), 'utf8') + '\n' + fs.readFileSync(path.join(ROOT, 'protocol.js'), 'utf8');
 const appSrc = fs.readFileSync(path.join(ROOT, 'public', 'app.js'), 'utf8');
 const supervisorSrc = fs.readFileSync(path.join(ROOT, 'supervisor.js'), 'utf8');
 const escapeHtmlStart = appSrc.indexOf('function escapeHtml(');
@@ -101,6 +102,93 @@ runGroup('failover', `
   eq(isValidCompletion('{"choices":[]}'), false, 'choices:[] 无效');
   eq(isValidCompletion('{"choices":[{"message":{"content":"hi"}}]}'), true, '正常choices有效');
   eq(isValidCompletion(''), false, '空body无效');
+`);
+
+// ================================================================
+// 组1b：失败分类（决定 同站重试 / 换站 / 原样返回客户端）
+//      治「站还没死就已经跳下一个站」：瞬时 5xx 先同站重试，请求体类错误不换站
+// ================================================================
+runGroup('failure-class', `
+  ${extractConsts(routerSrc, 'FAILOVER_HINT')}
+  ${extractFn(routerSrc, 'classifyFailure')}
+  ${extractFn(routerSrc, 'classifyNetworkError')}
+
+  // 换站类：别的站确实可能有救
+  eq(classifyFailure(429, 'rps exhausted'), 'failover', '429限流换站');
+  eq(classifyFailure(401, ''), 'failover', '401鉴权换站');
+  eq(classifyFailure(402, 'insufficient balance'), 'failover', '402余额换站');
+  eq(classifyFailure(403, 'forbidden'), 'failover', '403封禁换站');
+  eq(classifyFailure(404, 'model not found'), 'failover', '404换站');
+
+  // 瞬时类：先同站重试
+  eq(classifyFailure(502, ''), 'retry', '裸502先同站重试');
+  eq(classifyFailure(503, 'service unavailable'), 'retry', '503先同站重试');
+  eq(classifyFailure(500, 'internal error'), 'retry', '500先同站重试');
+
+  // 客户端类：换站只会重放同一个错误
+  eq(classifyFailure(400, 'context_length_exceeded'), 'client', '上下文超长不换站');
+  eq(classifyFailure(400, 'invalid request body'), 'client', '请求体非法不换站');
+  eq(classifyFailure(413, ''), 'client', '413不换站');
+  eq(classifyFailure(422, 'bad schema'), 'client', '422不换站');
+
+  // 400 带「换站也许有救」的关键词仍换站
+  eq(classifyFailure(400, 'unknown model foo'), 'failover', '400模型不存在→换站');
+  eq(classifyFailure(400, 'does not support image input'), 'failover', '400能力不支持→换站');
+
+  // 网络错误分类
+  eq(classifyNetworkError({ code: 'ENOTFOUND', message: 'getaddrinfo ENOTFOUND x' }), 'failover', 'DNS解析失败换站');
+  eq(classifyNetworkError({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' }), 'failover', '连接被拒换站');
+  eq(classifyNetworkError({ message: '响应头超时' }), 'failover', '45s头超时换站');
+  eq(classifyNetworkError({ code: 'ECONNRESET', message: 'socket hang up' }), 'retry', 'ECONNRESET同站重试');
+  eq(classifyNetworkError({ code: 'ETIMEDOUT', message: 'connect ETIMEDOUT' }), 'retry', 'ETIMEDOUT同站重试');
+`);
+
+// ================================================================
+// 组1c：count_tokens 本地估算（该端点绝不转发上游）
+// ================================================================
+runGroup('count-tokens-estimate', `
+  ${extractFn(routerSrc, 'estimateTokensFromText')}
+  ${extractFn(routerSrc, 'estimateAnthropicTokens')}
+
+  eq(estimateTokensFromText(''), 0, '空文本0');
+  eq(estimateTokensFromText('abcdefgh'), 2, '英文8字符≈2token');
+  eq(estimateTokensFromText('中文四个字'), 5, 'CJK按字数计');
+  eq(estimateTokensFromText('中文abcd'), 3, '中英混排分别计');
+
+  const est = estimateAnthropicTokens({
+    model: 'x',
+    system: '系统提示',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '你好' }] }],
+    tools: [{ name: 't', input_schema: { type: 'object' } }],
+  });
+  ok(Number.isInteger(est), '估算返回整数');
+  ok(est > 10, '估算包含 system/messages/tools');
+  ok(estimateAnthropicTokens(null) === 0, '空 payload 返回 0');
+  ok(estimateAnthropicTokens({ messages: [] }) > 0, '空消息也有基础开销');
+  // 长 tool_result 必须计入（否则上下文占用被严重低估）
+  const bigResult = 'x'.repeat(4000);
+  ok(estimateAnthropicTokens({ messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: bigResult }] }] }) > 900, '大 tool_result 被计入');
+`);
+
+// ================================================================
+// 组1d：客户端识别 classifyClient（Phase 1 诊断）
+// ================================================================
+runGroup('classify-client', `
+  ${extractFn(routerSrc, 'classifyClient')}
+
+  eq(classifyClient({ 'user-agent': 'claude-cli/2.1.346 (external)' }, '/v1/messages').name, 'claude-cli', 'Claude Code CLI 识别');
+  eq(classifyClient({ 'user-agent': 'claude-cli/2.1.346 (external)' }, '/v1/messages').version, '2.1.346', 'Claude Code 版本');
+  eq(classifyClient({ 'user-agent': 'claude-cli/2.1.346', 'x-claude-code-session-id': 'abc-123' }, '/v1/messages').sessionId, 'abc-123', 'sessionId 提取');
+  eq(classifyClient({ 'user-agent': 'Claude/1.0 Electron/33' }, '/v1/messages').name, 'claude-desktop', 'Claude Desktop 识别');
+  eq(classifyClient({ 'user-agent': 'ZCode/0.9.2' }, '/v1/messages').name, 'zcode', 'ZCode 识别');
+  eq(classifyClient({ 'user-agent': 'openai-node/5.0' }, '/v1/chat/completions').name, 'openai-sdk', 'OpenAI SDK 识别');
+  eq(classifyClient({ 'user-agent': 'curl/8.4.0' }, '/v1/chat/completions').name, 'curl', 'curl 识别');
+  eq(classifyClient({ 'user-agent': 'python-requests/2.31' }, '/v1/chat/completions').name, 'python-requests', 'python-requests 识别');
+  eq(classifyClient({ 'user-agent': 'Mozilla/5.0 (Windows NT 10.0)' }, '/v1/messages').name, 'browser', '浏览器识别');
+  eq(classifyClient({}, '/v1/messages').name, 'anthropic-format-client', '无 UA 的 Anthropic 路径兜底');
+  eq(classifyClient({}, '/v1/chat/completions').name, 'unknown', '无 UA 的 Chat 路径标 unknown');
+  eq(classifyClient({ 'user-agent': 'curl/8', 'x-client-name': 'my-script' }, '/v1/messages').name, 'my-script', 'X-Client-Name 优先');
+  eq(classifyClient({ 'user-agent': 'x'.repeat(300) }, '/v1/messages').ua.length, 100, 'UA 截断 100 字符');
 `);
 
 // ================================================================
@@ -292,9 +380,12 @@ runGroup('sanitize', `
   // stream_options 注入
   const r2 = sanitizeBody({ stream: true, messages: [] }, 'm');
   eq(r2.stream_options && r2.stream_options.include_usage, true, '流式自动请求usage');
-  // max_tokens clamp
-  eq(sanitizeBody({ messages: [], max_tokens: 999999 }, 'm').max_tokens, 32768, 'max_tokens上限clamp');
+  // max_tokens 不静默截断（客户端明确要多少给多少）；0（Anthropic 预热缓存语义）转 1
+  eq(sanitizeBody({ messages: [], max_tokens: 999999 }, 'm').max_tokens, 999999, 'max_tokens不静默截断');
+  eq(sanitizeBody({ messages: [], max_tokens: 0 }, 'm').max_tokens, 1, 'max_tokens=0转1(预热语义)');
   eq(sanitizeBody({ messages: [] }, 'm').max_tokens, undefined, '未传max_tokens不注入');
+  // reasoning_effort 透传
+  eq(sanitizeBody({ messages: [], reasoning_effort: 'medium' }, 'm').reasoning_effort, 'medium', 'reasoning_effort透传');
   // Anthropic tool (input_schema) → OpenAI function
   const r3 = sanitizeBody({ messages: [], tools: [{ name: 'get', description: 'd', input_schema: { type: 'object' } }] }, 'm');
   eq(r3.tools[0].type, 'function', '工具转OpenAI格式');
@@ -312,6 +403,8 @@ runGroup('sanitize', `
 // ================================================================
 runGroup('responses-sanitize', `
   const RESPONSES_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+  ${extractConsts(routerSrc, 'ANTHROPIC_ONLY_FIELDS')}
+  ${extractConsts(routerSrc, 'CHAT_ONLY_FIELDS')}
   ${extractFn(routerSrc, 'sanitizeResponsesBody')}
   ${extractFn(routerSrc, 'chatMessagesToResponsesInput')}
   ${extractFn(routerSrc, 'responsesTool')}
@@ -324,6 +417,8 @@ runGroup('responses-sanitize', `
   ${extractFn(routerSrc, 'createSseParser')}
   ${extractFn(routerSrc, 'fixMessage')}
   ${extractFn(routerSrc, 'fixTool')}
+  ${extractFn(routerSrc, 'sanitizeBody')}
+  ${extractFn(routerSrc, 'responsesInputToChat')}
 
   // 核心回归：Responses 原字段必须原样透传（此前按 Chat 白名单被丢光，上游 400）
   const orig = {
@@ -377,8 +472,84 @@ runGroup('responses-sanitize', `
   });
   eq(ar.stop, ['END'], 'Anthropic stop_sequences 转 stop');
   eq(ar.tool_choice.type, 'function', 'Anthropic named tool_choice 转 Chat function');
-  eq(ar.messages[1].tool_call_id, 'tu1', 'Anthropic tool_result 转 tool role');
+  eq(ar.messages[0].tool_call_id, 'tu1', 'Anthropic tool_result 转 tool role（tool 消息排在 user 文本前）');
+  eq(ar.messages[1].role, 'user', 'tool_result 后的文本合并为后续 user 消息');
   eq(ar.messages[2].tool_calls[0].function.name, 'lookup', 'Anthropic tool_use 转 assistant.tool_calls');
+  // tool_result 带 is_error 与图片块：都保留（B4）
+  const trErr = anthropicMessagesToChatMessages([{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: [{ type: 'text', text: 'boom' }] }] }]);
+  ok(trErr[0].content.startsWith('Error: '), 'is_error 标记保留');
+  const trImg = anthropicMessagesToChatMessages([{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: [{ type: 'text', text: 'see' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }] }] }]);
+  ok(trImg.some(m => Array.isArray(m.content) && m.content.some(b => b.type === 'image_url')), 'tool_result 里的图片保留为 image_url');
+  // #4：一条 user 消息里多个 tool_result、其中一个带图 → 所有 tool 消息必须连续，不能夹 user
+  const multiTr = anthropicMessagesToChatMessages([{ role: 'user', content: [
+    { type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'A' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA' } }] },
+    { type: 'tool_result', tool_use_id: 'b', content: [{ type: 'text', text: 'B' }] },
+    { type: 'text', text: 'after' },
+  ] }]);
+  const toolIdx = multiTr.map((m, i) => m.role === 'tool' ? i : -1).filter(i => i >= 0);
+  const imgMsgIdx = multiTr.findIndex(m => Array.isArray(m.content) && m.content.some(b => b.type === 'image_url'));
+  ok(toolIdx.length === 2 && imgMsgIdx > toolIdx[1], '多个 tool_result 时 tool 消息连续，图片排在其后');
+  // #6：Responses input 的 developer/system 角色不能丢
+  const devChat = responsesInputToChat({ input: [{ role: 'developer', content: 'DEV RULES' }, { role: 'system', content: 'SYS' }, { role: 'user', content: 'hi' }] });
+  ok(devChat.messages.some(m => m.role === 'system' && /DEV RULES/.test(m.content)), 'developer 角色保留为 system');
+  ok(devChat.messages.some(m => m.role === 'system' && /SYS/.test(m.content)), 'system 角色保留');
+  ok(devChat.messages.some(m => m.role === 'user' && m.content === 'hi'), 'user 消息保留');
+  // #7：reasoning.effort / text.format 不能静默丢
+  const effChat = responsesInputToChat({ input: 'hi', reasoning: { effort: 'xhigh' } });
+  eq(effChat.reasoning_effort, 'high', 'reasoning.effort 映射为 reasoning_effort（高档夹到 high）');
+  const fmtChat = responsesInputToChat({ input: 'hi', text: { format: { type: 'json_schema', name: 'out', schema: { type: 'object' } } } });
+  eq(fmtChat.response_format && fmtChat.response_format.type, 'json_schema', 'text.format.json_schema 映射为 response_format');
+  // #8：function_call_output.output 为内容数组时拼文本，不 JSON.stringify
+  const fco = responsesInputToChat({ input: [{ type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_text', text: 'x' }, { type: 'input_text', text: 'y' }] }] });
+  const toolMsg = fco.messages.find(m => m.role === 'tool');
+  ok(toolMsg && toolMsg.content === 'x\\ny', 'function_call_output 数组拼成纯文本');
+  // 复查补漏：parallel_tool_calls 三处映射
+  eq(sanitizeBody({ messages: [], parallel_tool_calls: false }, 'm', false).parallel_tool_calls, false, 'Chat→Chat 保留 parallel_tool_calls');
+  eq(sanitizeBody(responsesInputToChat({ input: 'hi', parallel_tool_calls: false }), 'm', false).parallel_tool_calls, false, 'Responses→Chat 保留 parallel_tool_calls');
+  eq(anthropicRequestToChat({ messages: [], tool_choice: { type: 'auto', disable_parallel_tool_use: true } }).parallel_tool_calls, false, 'Anthropic disable_parallel_tool_use → parallel_tool_calls=false');
+  eq(sanitizeResponsesBody({ input: 'hi', tool_choice: { type: 'auto', disable_parallel_tool_use: true } }, 'm', 'anthropic').parallel_tool_calls, false, 'Anthropic→Responses disable_parallel_tool_use');
+  eq(sanitizeResponsesBody({ input: 'hi', parallel_tool_calls: false }, 'm', 'chat').parallel_tool_calls, false, 'Responses 客户端 parallel_tool_calls 保留');
+  // 结构化输出映射：Chat/Anthropic → Responses text.format
+  const rfResp = sanitizeResponsesBody({ messages: [{ role: 'user', content: 'hi' }], response_format: { type: 'json_object' } }, 'm', 'chat');
+  eq(rfResp.text && rfResp.text.format && rfResp.text.format.type, 'json_object', 'Chat response_format → Responses text.format');
+  const rfAnthropic = anthropicRequestToChat({ messages: [], output_config: { format: { type: 'json_schema', schema: { type: 'object' } } } });
+  eq(rfAnthropic.response_format && rfAnthropic.response_format.type, 'json_schema', 'Anthropic output_config.format → Chat response_format');
+  const rfAnthropicResp = sanitizeResponsesBody({ input: 'hi', output_config: { format: { type: 'json_object' } } }, 'm', 'anthropic');
+  eq(rfAnthropicResp.text && rfAnthropicResp.text.format && rfAnthropicResp.text.format.type, 'json_object', 'Anthropic output_config.format → Responses text.format');
+  // 复查①：anthropicRequestToChat 映射出的 response_format 不得泄漏给 Responses 上游
+  eq(rfAnthropicResp.response_format, undefined, 'Anthropic→Responses 不泄漏 response_format');
+  // 复查②：strict 只在客户端明确 true 时传 true，缺省 false
+  const noStrict = sanitizeResponsesBody({ messages: [{ role: 'user', content: 'hi' }], response_format: { type: 'json_schema', json_schema: { name: 's', schema: { type: 'object' } } } }, 'm', 'chat');
+  eq(noStrict.text.format.strict, false, 'strict 缺省 false');
+  eq(anthropicRequestToChat({ messages: [], output_config: { format: { type: 'json_schema', schema: { type: 'object' }, strict: true } } }).response_format.json_schema.strict, true, 'strict 显式 true 保留');
+  eq(responsesInputToChat({ input: 'hi', text: { format: { type: 'json_schema', schema: { type: 'object' }, strict: true } } }).response_format.json_schema.strict, true, 'Responses→Chat strict true 保留');
+  // type:message 缺 role 按 user 处理
+  const msgNoRole = responsesInputToChat({ input: [{ type: 'message', content: [{ type: 'input_text', text: 'HELLO' }] }] });
+  ok(msgNoRole.messages.some(m => m.role === 'user' && m.content === 'HELLO'), 'type:message 无 role 按 user 处理');
+  // 非 anthropic 客户端夹带 Anthropic 字段同样剥离（100 站 400 Unsupported parameter: output_config）
+  const strayLeak = sanitizeResponsesBody({ input: 'hi', output_config: { effort: 'high' }, safeguards: 'x' }, 'm', 'chat');
+  eq(strayLeak.output_config, undefined, 'chat 客户端夹带 output_config 也被剥');
+  eq(strayLeak.safeguards, undefined, 'chat 客户端夹带 safeguards 也被剥');
+  // adaptive thinking + output_config.effort（Claude Code 新版）
+  eq(anthropicRequestToChat({ messages: [], thinking: { type: 'adaptive' }, output_config: { effort: 'high' } }).reasoning_effort, 'high', 'adaptive thinking → reasoning_effort');
+  eq(sanitizeResponsesBody({ input: [], thinking: { type: 'adaptive' }, output_config: { effort: 'max' } }, 'm', 'anthropic').reasoning.effort, 'max', 'adaptive thinking → Responses effort');
+  // Responses 站同样剥 Anthropic 专属字段（B2）
+  const leak = sanitizeResponsesBody({ input: 'hi', safeguards: 'x', output_config: { effort: 'max' }, betas: ['a'], top_k: 5 }, 'm', 'anthropic');
+  eq(leak.safeguards, undefined, 'Responses 剥离 safeguards');
+  eq(leak.output_config, undefined, 'Responses 剥离 output_config');
+  eq(leak.betas, undefined, 'Responses 剥离 betas');
+  eq(leak.top_k, undefined, 'Responses 剥离 top_k');
+  // B8：Chat 客户端 → Responses 站，Chat 专属字段同样剥离
+  const chatLeak = sanitizeResponsesBody({ messages: [{ role: 'user', content: 'hi' }], response_format: { type: 'json_object' }, presence_penalty: 0.5, seed: 7, logprobs: true }, 'm', 'chat');
+  eq(chatLeak.response_format, undefined, 'Responses 剥离 response_format');
+  eq(chatLeak.presence_penalty, undefined, 'Responses 剥离 presence_penalty');
+  eq(chatLeak.seed, undefined, 'Responses 剥离 seed');
+  eq(chatLeak.logprobs, undefined, 'Responses 剥离 logprobs');
+  // usage 换算不重复计费（H3）
+  eq(responsesUsageToAnthropic({ prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 60 } }).input_tokens, 40, 'input_tokens 不含缓存');
+  eq(responsesUsageToAnthropic({ prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 60 } }).cache_read_input_tokens, 60, '缓存单列');
+  // 有 tool_calls 即使 finish_reason=stop 也判 tool_use（H1）
+  eq(anthropicMessageFromChat({ choices: [{ finish_reason: 'stop', message: { content: '', tool_calls: [{ id: 'x', function: { name: 'f', arguments: '{}' } }] } }] }, 'm').stop_reason, 'tool_use', 'tool_calls 优先于 finish_reason');
   const anthResponses = sanitizeResponsesBody({
     system: 'Be concise', max_tokens: 900, tool_choice: { type: 'tool', name: 'lookup' },
     tools: [{ name: 'lookup', input_schema: { type: 'object' } }],
